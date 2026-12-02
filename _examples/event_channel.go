@@ -48,13 +48,13 @@ func main() {
 
 	go func() {
 		for i := 0; i < 100; i++ {
-			fbEvent.PostEvent(events[ rand.Intn(2)])
+			fbEvent.PostEvent(events[rand.Intn(2)])
 		}
 	}()
 
 	for event := range chEvent {
 		log.Printf("event: %s, count: %d, id: %d, remote id:%d \n",
 			event.Name, event.Count, event.ID, event.RemoteID)
-		time.Sleep(time.Millisecond*50) // for example: that the quantity may be greater than one
+		time.Sleep(time.Millisecond * 50) // for example: that the quantity may be greater than one
 	}
 }

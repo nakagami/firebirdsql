@@ -78,3 +78,23 @@ jobs:
         FIREBIRDSQL_REQUIRE_PLUGIN_SWITCH: ${{ matrix.require-plugin-switch }}
       run: |
         go test -race -count=1 -v ./...
+
+  gofmt-vet:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.27'
+    - name: gofmt
+      run: |
+        files=$(gofmt -l .)
+        if [ -n "$files" ]; then
+          echo "These files need gofmt -w:"
+          echo "$files"
+          exit 1
+        fi
+    - name: go vet
+      run: go vet ./...

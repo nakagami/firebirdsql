@@ -49,7 +49,7 @@ func main() {
 
 	go func() {
 		for i := 0; i < 100; i++ {
-			fbEvent.PostEvent(events[ rand.Intn(2)])
+			fbEvent.PostEvent(events[rand.Intn(2)])
 		}
 	}()
 
