@@ -485,5 +485,3 @@ func TestEncodeDecodeSliceINT128RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []any{"123.45", "-0.99", "10.00"}, decoded)
 }
-
-
