@@ -302,7 +302,13 @@ func (p *wireProtocol) sendPackets() (written int, err error) {
 		}
 		written += n
 	}
-	p.conn.Flush()
+	if err == nil && p.conn.Flush() != nil {
+		// requests shorter than the bufio.Writer only reach the socket here
+		err = driver.ErrBadConn
+	}
+	if err != nil {
+		p.desynced = true
+	}
 	p.buf = p.buf[:0]
 	return
 }
@@ -327,6 +333,11 @@ func (p *wireProtocol) recvPackets(n int) ([]byte, error) {
 	for totalRead < n {
 		read, err = p.conn.Read(buf[totalRead:n])
 		if err != nil {
+			// A dead socket (EOF, reset) must not go back to the pool. A
+			// deadline is left to the callers: cancelAndDrain reuses the wire.
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				p.desynced = true
+			}
 			p.debugPrint("\trecvPackets():%v:%v", buf, err)
 			return buf, err
 		}
