@@ -788,11 +788,10 @@ func (p *wireProtocol) _parse_connect_response(user string, password string, opt
 		return
 	}
 
-	// Check if server accepted compression
-	if (p.acceptType & pflag_compress) != 0 {
-		p.conn.enableCompression()
-		p.acceptType = p.acceptType & ptype_MASK
-	}
+	// The server compresses only what follows the accept packet, so
+	// compression is switched on once the whole packet has been read.
+	compress := (p.acceptType & pflag_compress) != 0
+	p.acceptType = p.acceptType & ptype_MASK
 
 	mode, err := parseWireCryptMode(options["wire_crypt"])
 	if err != nil {
@@ -827,6 +826,9 @@ func (p *wireProtocol) _parse_connect_response(user string, password string, opt
 
 		if _, err = p.recvHandshakeBlob("accept keys"); err != nil {
 			return
+		}
+		if compress {
+			p.conn.enableCompression()
 		}
 
 		if isAuthenticated == 0 {
@@ -908,6 +910,9 @@ func (p *wireProtocol) _parse_connect_response(user string, password string, opt
 	} else if opcode != op_accept {
 		err = errors.New("_parse_connect_response() protocol error")
 		return
+	}
+	if compress && opcode == op_accept {
+		p.conn.enableCompression()
 	}
 
 	// Single wire-crypt decision point. Unlike the old in-block check, this runs
