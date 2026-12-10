@@ -1702,12 +1702,18 @@ func (p *wireProtocol) opPrepareStatement(stmtHandle int32, transHandle int32, q
 }
 
 func (p *wireProtocol) opInfoSql(stmtHandle int32, vars []byte) error {
+	return p.opInfoSqlBuffer(stmtHandle, vars, BUFFER_LEN)
+}
+
+// opInfoSqlBuffer is opInfoSql with a response buffer of bufferLen bytes,
+// for items such as plans that may not fit the default.
+func (p *wireProtocol) opInfoSqlBuffer(stmtHandle int32, vars []byte, bufferLen int) error {
 	p.debugPrint("opInfoSql")
 	p.packInt(op_info_sql)
 	p.packInt(stmtHandle)
 	p.packInt(0)
 	p.packBytes(vars)
-	p.packInt(int32(BUFFER_LEN))
+	p.packInt(int32(bufferLen))
 	_, err := p.sendPackets()
 	return err
 }
