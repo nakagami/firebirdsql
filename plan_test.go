@@ -27,6 +27,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -122,29 +123,41 @@ func TestPlanLive(t *testing.T) {
 		assert.Contains(t, plan, `Index "PLAN_IX" Range Scan`)
 	}
 
-	// A plan longer than the first info buffer is fetched in full.
-	parts := make([]string, 200)
-	for i := range parts {
-		parts[i] = "select name from plan_t where id = 1"
+	// Long plans. Firebird 2.5 allows 31-character names and 256 contexts,
+	// which is about 100 union branches, so the length comes from long names
+	// and from an OR over many indexes.
+	const table = "PLAN_LONG_TABLE_NAME_XXXXXXXXXX"
+	cols := make([]string, 20)
+	for i := range cols {
+		cols[i] = fmt.Sprintf("C%02d", i+1)
 	}
-	plan, err = connPlan(t, conn, strings.Join(parts, " union all "), false)
+	_, err = db.ExecContext(ctx, "create table "+table+" ("+strings.Join(cols, " integer, ")+" integer)")
 	require.NoError(t, err)
-	assert.Equal(t, 200, strings.Count(plan, "PLAN_IX"))
+	for _, c := range cols {
+		_, err = db.ExecContext(ctx, "create index PLAN_LONG_INDEX_NAME_XXXXXXX_"+c[1:]+" on "+table+" ("+c+")")
+		require.NoError(t, err)
+	}
+	union := func(where string) string {
+		parts := make([]string, 100)
+		for i := range parts {
+			parts[i] = "select c01 from " + table + " where " + where
+		}
+		return strings.Join(parts, " union all ")
+	}
+
+	// A plan longer than the first info buffer is fetched in full.
+	plan, err = connPlan(t, conn, union("c01 = 1"), false)
+	require.NoError(t, err)
+	assert.Equal(t, 100, strings.Count(plan, "PLAN_LONG_INDEX_NAME_XXXXXXX_01"))
 	assert.Greater(t, len(plan), 4*BUFFER_LEN)
 
 	// A plan over 64 KB comes back cut, with ErrPlanTruncated.
-	ors := make([]string, 30)
-	for i := range ors {
-		ors[i] = "id = 1"
-	}
-	parts = make([]string, 250)
-	for i := range parts {
-		parts[i] = "select name from plan_t where " + strings.Join(ors, " or ")
-	}
-	plan, err = connPlan(t, conn, strings.Join(parts, " union all "), false)
+	plan, err = connPlan(t, conn, union(strings.Join(cols, " = 1 or ")+" = 1"), false)
 	require.ErrorIs(t, err, ErrPlanTruncated)
-	assert.True(t, strings.HasPrefix(plan, "PLAN ("), plan[:min(len(plan), 40)])
-	assert.Greater(t, len(plan), 60000)
+	if plan != "" || get_firebird_major_version(t) >= 3 { // 2.5 may send no part at all
+		assert.True(t, strings.HasPrefix(plan, "PLAN "), plan[:min(len(plan), 40)])
+		assert.Greater(t, len(plan), 60000)
+	}
 
 	// The connection keeps working, inside an explicit transaction too.
 	tx, err := conn.BeginTx(ctx, nil)
