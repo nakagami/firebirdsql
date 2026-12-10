@@ -46,7 +46,8 @@ var ErrPlanTruncated = errors.New("firebirdsql: plan is truncated")
 // execution plan without executing it. With detailed set it returns the
 // explained (tree) plan of Firebird 3+, otherwise the classic PLAN (...) text.
 // The leading newline the server puts before the plan is removed. A plan
-// longer than 64 KB is returned cut, with ErrPlanTruncated.
+// longer than 64 KB is returned cut, with ErrPlanTruncated; Firebird 2.5
+// sends no plan for it, so the result is empty.
 //
 // Because the concrete connection type is unexported, reach it through
 // sql.Conn.Raw, the same way as WireCipher:

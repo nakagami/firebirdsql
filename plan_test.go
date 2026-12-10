@@ -152,11 +152,15 @@ func TestPlanLive(t *testing.T) {
 	assert.Greater(t, len(plan), 4*BUFFER_LEN)
 
 	// A plan over 64 KB comes back cut, with ErrPlanTruncated.
+	// Firebird 2.5 sends no plan at all for it.
 	plan, err = connPlan(t, conn, union(strings.Join(cols, " = 1 or ")+" = 1"), false)
-	require.ErrorIs(t, err, ErrPlanTruncated)
-	if plan != "" || get_firebird_major_version(t) >= 3 { // 2.5 may send no part at all
+	if get_firebird_major_version(t) >= 3 {
+		require.ErrorIs(t, err, ErrPlanTruncated)
 		assert.True(t, strings.HasPrefix(plan, "PLAN "), plan[:min(len(plan), 40)])
 		assert.Greater(t, len(plan), 60000)
+	} else {
+		require.NoError(t, err)
+		assert.Empty(t, plan)
 	}
 
 	// The connection keeps working, inside an explicit transaction too.
