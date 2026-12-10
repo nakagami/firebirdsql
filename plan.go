@@ -32,15 +32,21 @@ import (
 // isc_info_sql_explain_plan asks for the detailed, tree-shaped plan (Firebird 3+).
 const isc_info_sql_explain_plan = 26
 
-// planBufferLimit caps the info buffer: plans of huge statements are cut, not fetched forever.
-const planBufferLimit = 1 << 20
+// planBufferLimit caps the info buffer. The plan item has a 16-bit length,
+// so the server never returns more than 64 KB of plan.
+const planBufferLimit = 0xFFFF
 
 var errPlanResponse = errors.New("firebirdsql: malformed plan response")
+
+// ErrPlanTruncated is returned by Plan, together with the part it got, when
+// the plan does not fit in the 64 KB the server can return.
+var ErrPlanTruncated = errors.New("firebirdsql: plan is truncated")
 
 // Plan prepares query in the connection's current transaction and returns its
 // execution plan without executing it. With detailed set it returns the
 // explained (tree) plan of Firebird 3+, otherwise the classic PLAN (...) text.
-// The leading newline the server puts before the plan is removed.
+// The leading newline the server puts before the plan is removed. A plan
+// longer than 64 KB is returned cut, with ErrPlanTruncated.
 //
 // Because the concrete connection type is unexported, reach it through
 // sql.Conn.Raw, the same way as WireCipher:
@@ -79,7 +85,7 @@ func (fc *firebirdsqlConn) Plan(ctx context.Context, query string, detailed bool
 		}
 		defer stmt.Close()
 
-		for size := 4 * BUFFER_LEN; ; size *= 2 {
+		for size := 4 * BUFFER_LEN; ; size = min(size*2, planBufferLimit) {
 			if err := fc.wp.opInfoSqlBuffer(stmt.stmtHandle, []byte{item}, size); err != nil {
 				return err
 			}
@@ -89,8 +95,11 @@ func (fc *firebirdsqlConn) Plan(ctx context.Context, query string, detailed bool
 			}
 			var truncated bool
 			plan, truncated, err = decodePlan(buf, item)
-			if err != nil || !truncated || size >= planBufferLimit {
+			if err != nil || !truncated {
 				return err
+			}
+			if size >= planBufferLimit {
+				return ErrPlanTruncated
 			}
 		}
 	})
@@ -98,7 +107,8 @@ func (fc *firebirdsqlConn) Plan(ctx context.Context, query string, detailed bool
 }
 
 // decodePlan reads the plan item of an op_info_sql response. A statement
-// without a plan (DDL, for one) gives an empty string.
+// without a plan (DDL, for one) gives an empty string. When the plan does not
+// fit, truncated is set and plan holds the part that came.
 func decodePlan(buf []byte, item byte) (plan string, truncated bool, err error) {
 	if len(buf) == 0 {
 		return "", false, errPlanResponse
@@ -117,12 +127,13 @@ func decodePlan(buf []byte, item byte) (plan string, truncated bool, err error) 
 	}
 	size := int(bytes_to_uint16(buf[1:3]))
 	if size > len(buf)-3 {
-		return "", true, nil
+		return strings.TrimLeft(string(buf[3:]), "\n"), true, nil
 	}
+	plan = strings.TrimLeft(string(buf[3:3+size]), "\n")
 	// A plan that does not fit is cut by the server, which then puts
 	// isc_info_truncated after it.
 	if rest := buf[3+size:]; len(rest) > 0 && rest[0] == isc_info_truncated {
-		return "", true, nil
+		return plan, true, nil
 	}
-	return strings.TrimLeft(string(buf[3:3+size]), "\n"), false, nil
+	return plan, false, nil
 }

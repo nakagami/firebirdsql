@@ -46,8 +46,8 @@ func TestDecodePlan(t *testing.T) {
 		{"plan", []byte{isc_info_sql_get_plan, 6, 0, '\n', 'P', 'L', 'A', 'N', ' ', isc_info_end}, "PLAN ", false, false},
 		{"no plan", []byte{isc_info_end}, "", false, false},
 		{"truncated", []byte{isc_info_truncated}, "", true, false},
-		{"cut by server", []byte{isc_info_sql_get_plan, 1, 0, 'P', isc_info_truncated}, "", true, false},
-		{"cut length", []byte{isc_info_sql_get_plan, 50, 0, 'P'}, "", true, false},
+		{"cut by server", []byte{isc_info_sql_get_plan, 2, 0, '\n', 'P', isc_info_truncated}, "P", true, false},
+		{"cut length", []byte{isc_info_sql_get_plan, 50, 0, '\n', 'P'}, "P", true, false},
 		{"other item", []byte{isc_info_sql_stmt_type, 1, 0, 1}, "", false, true},
 		{"empty", nil, "", false, true},
 	}
@@ -131,6 +131,20 @@ func TestPlanLive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 200, strings.Count(plan, "PLAN_IX"))
 	assert.Greater(t, len(plan), 4*BUFFER_LEN)
+
+	// A plan over 64 KB comes back cut, with ErrPlanTruncated.
+	ors := make([]string, 30)
+	for i := range ors {
+		ors[i] = "id = 1"
+	}
+	parts = make([]string, 250)
+	for i := range parts {
+		parts[i] = "select name from plan_t where " + strings.Join(ors, " or ")
+	}
+	plan, err = connPlan(t, conn, strings.Join(parts, " union all "), false)
+	require.ErrorIs(t, err, ErrPlanTruncated)
+	assert.True(t, strings.HasPrefix(plan, "PLAN ("), plan[:min(len(plan), 40)])
+	assert.Greater(t, len(plan), 60000)
 
 	// The connection keeps working, inside an explicit transaction too.
 	tx, err := conn.BeginTx(ctx, nil)
