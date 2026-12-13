@@ -2049,13 +2049,17 @@ func (p *wireProtocol) opFetchResponse(stmtHandle int32, transHandle int32, xsql
 		return nil, false, fmt.Errorf("firebirdsql: reading fetch response header: %w", errors.Join(err, driver.ErrBadConn))
 	}
 	for bytes_to_bint32(b) == op_dummy {
-		b, _ = p.recvPackets(4)
+		if b, err = p.recvPackets(4); err != nil {
+			return nil, false, fmt.Errorf("firebirdsql: reading fetch response header: %w", errors.Join(err, driver.ErrBadConn))
+		}
 	}
 
 	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
 		p.lazyResponseCount--
 		p._parse_op_response()
-		b, _ = p.recvPackets(4)
+		if b, err = p.recvPackets(4); err != nil {
+			return nil, false, fmt.Errorf("firebirdsql: reading fetch response header: %w", errors.Join(err, driver.ErrBadConn))
+		}
 	}
 	b, err = p.consumeInlineBlobsStarting(b)
 	if err != nil {
@@ -2204,7 +2208,9 @@ func (p *wireProtocol) opResponse() (int32, []byte, []byte, error) {
 		return 0, nil, nil, err
 	}
 	for bytes_to_bint32(b) == op_dummy {
-		b, _ = p.recvPackets(4)
+		if b, err = p.recvPackets(4); err != nil {
+			return 0, nil, nil, err
+		}
 	}
 	for bytes_to_bint32(b) == op_crypt_key_callback {
 
@@ -2213,14 +2219,20 @@ func (p *wireProtocol) opResponse() (int32, []byte, []byte, error) {
 			return 0, nil, nil, err
 		}
 
-		b, _ = p.recvPackets(12)
-		b, _ = p.recvPackets(4)
+		if _, err = p.recvPackets(12); err != nil {
+			return 0, nil, nil, err
+		}
+		if b, err = p.recvPackets(4); err != nil {
+			return 0, nil, nil, err
+		}
 
 	}
 	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
 		p.lazyResponseCount--
 		_, _, _, _ = p._parse_op_response()
-		b, _ = p.recvPackets(4)
+		if b, err = p.recvPackets(4); err != nil {
+			return 0, nil, nil, err
+		}
 	}
 
 	if bytes_to_bint32(b) != op_response {
@@ -2271,7 +2283,9 @@ func (p *wireProtocol) opSqlResponse(xsqlda []xSQLVAR) ([]driver.Value, error) {
 	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
 		p.lazyResponseCount--
 		_, _, _, _ = p._parse_op_response()
-		b, _ = p.recvPackets(4)
+		if b, err = p.recvPackets(4); err != nil {
+			return nil, err
+		}
 	}
 	b, err = p.consumeInlineBlobsStarting(b)
 	if err != nil {
