@@ -1686,14 +1686,18 @@ func (p *wireProtocol) dropPendingFree() {
 }
 
 // skipDeferredResponses consumes the op_response packets owed for deferred
-// requests that precede the response a reader expects. b is the operation
-// code just read; the returned code is the first one that isn't owed.
+// requests that precede the response a reader expects. Server errors from the
+// deferred operations are ignored, while wire errors are returned. b is the
+// operation code just read; the returned code is the first one that isn't owed.
 func (p *wireProtocol) skipDeferredResponses(b []byte) ([]byte, error) {
 	var err error
 	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
 		p.lazyResponseCount--
 		if _, _, _, err = p._parse_op_response(); err != nil {
-			return b, err
+			var fbErr *FbError
+			if !errors.As(err, &fbErr) {
+				return b, err
+			}
 		}
 		if b, err = p.recvPackets(4); err != nil {
 			return b, err
@@ -2054,12 +2058,8 @@ func (p *wireProtocol) opFetchResponse(stmtHandle int32, transHandle int32, xsql
 		}
 	}
 
-	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
-		p.lazyResponseCount--
-		p._parse_op_response()
-		if b, err = p.recvPackets(4); err != nil {
-			return nil, false, fmt.Errorf("firebirdsql: reading fetch response header: %w", errors.Join(err, driver.ErrBadConn))
-		}
+	if b, err = p.skipDeferredResponses(b); err != nil {
+		return nil, false, fmt.Errorf("firebirdsql: reading fetch response header: %w", errors.Join(err, driver.ErrBadConn))
 	}
 	b, err = p.consumeInlineBlobsStarting(b)
 	if err != nil {
@@ -2227,12 +2227,8 @@ func (p *wireProtocol) opResponse() (int32, []byte, []byte, error) {
 		}
 
 	}
-	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
-		p.lazyResponseCount--
-		_, _, _, _ = p._parse_op_response()
-		if b, err = p.recvPackets(4); err != nil {
-			return 0, nil, nil, err
-		}
+	if b, err = p.skipDeferredResponses(b); err != nil {
+		return 0, nil, nil, err
 	}
 
 	if bytes_to_bint32(b) != op_response {
@@ -2280,12 +2276,8 @@ func (p *wireProtocol) opSqlResponse(xsqlda []xSQLVAR) ([]driver.Value, error) {
 			return nil, err
 		}
 	}
-	for bytes_to_bint32(b) == op_response && p.lazyResponseCount > 0 {
-		p.lazyResponseCount--
-		_, _, _, _ = p._parse_op_response()
-		if b, err = p.recvPackets(4); err != nil {
-			return nil, err
-		}
+	if b, err = p.skipDeferredResponses(b); err != nil {
+		return nil, err
 	}
 	b, err = p.consumeInlineBlobsStarting(b)
 	if err != nil {
