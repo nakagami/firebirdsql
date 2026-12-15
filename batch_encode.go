@@ -320,13 +320,13 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, error) {
 	switch x.sqltype {
 	case SQL_TYPE_SHORT, SQL_TYPE_LONG:
-		v, err := toInt64(arg)
+		v, err := toStoredInt(arg, x)
 		if err != nil {
 			return nil, err
 		}
 		return bint32_to_bytes(int32(v)), nil
 	case SQL_TYPE_INT64, SQL_TYPE_QUAD:
-		v, err := toInt64(arg)
+		v, err := toStoredInt(arg, x)
 		if err != nil {
 			return nil, err
 		}
