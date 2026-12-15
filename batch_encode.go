@@ -34,6 +34,34 @@ import (
 	"time"
 )
 
+// batchTextLength is the declared length of the parameters that travel as text.
+const batchTextLength = 128
+
+// batchMessageVars returns the parameters as the batch message declares them. INT128 and
+// DECFLOAT are declared as VARCHAR: the server converts the text, as it does for Exec.
+func batchMessageVars(xsqlda []xSQLVAR) []xSQLVAR {
+	vars := make([]xSQLVAR, len(xsqlda))
+	for i, x := range xsqlda {
+		switch x.sqltype {
+		case SQL_TYPE_INT128, SQL_TYPE_DEC64, SQL_TYPE_DEC128:
+			x.sqltype = SQL_TYPE_VARYING
+			x.sqlscale = 0
+			x.sqlsubtype = 0
+			x.sqllen = batchTextLength
+		}
+		vars[i] = x
+	}
+	return vars
+}
+
+// batchTextPad returns the byte that pads a CHAR value: zero for OCTETS, else a space.
+func (x *xSQLVAR) batchTextPad() byte {
+	if x.sqlsubtype == 1 { // OCTETS
+		return 0
+	}
+	return ' '
+}
+
 func calculateBatchMessageLength(xsqlda []xSQLVAR) int {
 	length := 0
 	for _, x := range xsqlda {
@@ -81,7 +109,7 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 		}
 		b, err := p.encodeBatchField(xsqlda[i], arg)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("firebirdsql: batch parameter %d: %w", i+1, err)
 		}
 		fieldBufs[i] = b
 	}
@@ -106,12 +134,9 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 			}
 		case SQL_TYPE_TEXT:
 			need := x.sqllen
-			if len(fb) > need {
-				fb = fb[:need]
-			}
 			out.Write(fb)
 			if len(fb) < need {
-				out.Write(bytes.Repeat([]byte{0x20}, need-len(fb)))
+				out.Write(bytes.Repeat([]byte{x.batchTextPad()}, need-len(fb)))
 			}
 			pad := (4 - need) & 3
 			if pad > 0 {
@@ -176,7 +201,11 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		}
 		s = p.encodeString(s)
 		b := []byte(s)
-		if x.sqllen > 0 && len(b) > x.sqllen {
+		if len(b) > x.sqllen {
+			// like the server, drop padding but never data
+			if len(bytes.TrimRight(b[x.sqllen:], string(x.batchTextPad()))) > 0 {
+				return nil, fmt.Errorf("text of %d bytes is too long, the limit is %d", len(b), x.sqllen)
+			}
 			b = b[:x.sqllen]
 		}
 		return b, nil
@@ -198,15 +227,22 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 			return nil, err
 		}
 		return _convert_timestamp(t), nil
-	case SQL_TYPE_BLOB, SQL_TYPE_ARRAY:
-		return nil, fmt.Errorf("firebirdsql: batch does not support blob/array parameters")
-	default:
-		s, err := toString(arg)
+	case SQL_TYPE_TIME_TZ:
+		t, err := toTime(arg)
 		if err != nil {
 			return nil, err
 		}
-		s = p.encodeString(s)
-		return []byte(s), nil
+		return _convert_time_tz(t, resolveTimezoneFor(t, p.timezone)), nil
+	case SQL_TYPE_TIMESTAMP_TZ:
+		t, err := toTime(arg)
+		if err != nil {
+			return nil, err
+		}
+		return _convert_timestamp_tz(t, resolveTimezoneFor(t, p.timezone)), nil
+	case SQL_TYPE_BLOB, SQL_TYPE_ARRAY:
+		return nil, fmt.Errorf("blob and array parameters are not supported")
+	default:
+		return nil, fmt.Errorf("type %d is not supported", x.sqltype)
 	}
 }
 

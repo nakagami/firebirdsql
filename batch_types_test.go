@@ -1,0 +1,195 @@
+/*
+******************************************************************************
+The MIT License (MIT)
+
+# Copyright (c) 2026 Hajime Nakagami
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+******************************************************************************
+*/
+package firebirdsql
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// batchInsert runs one row through a PreparedBatch on conn.
+func batchInsert(ctx context.Context, conn *sql.Conn, query string, args ...driver.Value) error {
+	return conn.Raw(func(dc any) error {
+		b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, query, BatchOptions{})
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		if err := b.Add(args...); err != nil {
+			return err
+		}
+		res, err := b.Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if res.Affected != 1 {
+			return fmt.Errorf("affected %d, want 1", res.Affected)
+		}
+		return nil
+	})
+}
+
+// A value added to a batch must be stored as db.Exec stores it, or be refused when Exec
+// refuses it. Every row also has a column after the tested one: a field of the wrong size
+// shifts it.
+func TestBatchStoresLikeExec(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_types_")
+	requireBatchSupport(t, db)
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	at := time.Date(2024, 7, 1, 12, 30, 15, 123400000, time.UTC)
+	const maxInt128 = "170141183460469231731687303715884105727"
+
+	cases := []struct {
+		column string
+		value  driver.Value
+		fails  bool
+	}{
+		{"INT128", "1", false},
+		{"INT128", int64(-42), false},
+		{"INT128", maxInt128, false},
+		{"INT128", "-170141183460469231731687303715884105728", false},
+		{"INT128", maxInt128 + "0", true},
+		{"INT128", "abc", true},
+		{"INT128", nil, false},
+		{"NUMERIC(38,2)", "123456789012345678901234567890123456.78", false},
+		{"NUMERIC(38,2)", "-0.05", false},
+		{"NUMERIC(38,2)", int64(12), false},
+		{"NUMERIC(38,2)", 12.5, false},
+		{"DECFLOAT(16)", "1234567890.123456", false},
+		{"DECFLOAT(16)", "-1.5E+300", false},
+		{"DECFLOAT(34)", "1.234567890123456789012345678901234", false},
+		{"DECFLOAT(34)", int64(7), false},
+		{"DECFLOAT(34)", nil, false},
+		{"TIMESTAMP WITH TIME ZONE", at, false},
+		{"TIMESTAMP WITH TIME ZONE", at.In(berlin), false},
+		{"TIMESTAMP WITH TIME ZONE", at.In(time.FixedZone("+05:30", 5*3600+1800)), false},
+		{"TIMESTAMP WITH TIME ZONE", nil, false},
+		{"TIME WITH TIME ZONE", at, false},
+		{"TIME WITH TIME ZONE", at.In(berlin), false},
+		{"VARCHAR(2) CHARACTER SET UTF8", "😀😀", false},
+		{"VARCHAR(2) CHARACTER SET UTF8", "😀😀😀", true},
+		{"VARCHAR(2) CHARACTER SET UTF8", "abc", true},
+		{"VARCHAR(2) CHARACTER SET UTF8", "ab" + strings.Repeat(" ", 20), false},
+		{"CHAR(3) CHARACTER SET NONE", "ab", false},
+		{"CHAR(3) CHARACTER SET NONE", "abcd", true},
+		{"VARCHAR(3) CHARACTER SET NONE", "abcd", true},
+		{"VARCHAR(3) CHARACTER SET NONE", "abc  ", false},
+		{"CHAR(4) CHARACTER SET OCTETS", []byte{1, 2}, false},
+		{"CHAR(4) CHARACTER SET OCTETS", []byte{1, 2, 3, 4, 5}, true},
+		{"VARCHAR(2) CHARACTER SET OCTETS", []byte{1, 2, 3}, true},
+	}
+	for i, c := range cases {
+		name := fmt.Sprintf("%s/%v", c.column, c.value)
+		if len(name) > 60 {
+			name = fmt.Sprintf("%s...", name[:60])
+		}
+		t.Run(name, func(t *testing.T) {
+			table := fmt.Sprintf("t_batch_%d", i)
+			mustExec(t, ctx, conn, "CREATE TABLE "+table+" (src VARCHAR(5), v "+c.column+", tail INTEGER)")
+			query := "INSERT INTO " + table + " (src, v, tail) VALUES (?, ?, ?)"
+
+			_, execErr := conn.ExecContext(ctx, query, "exec", c.value, 77)
+			batchErr := batchInsert(ctx, conn, query, "batch", c.value, int64(77))
+			if c.fails {
+				require.Error(t, execErr, "Exec")
+				require.Error(t, batchErr, "batch")
+				return
+			}
+			require.NoError(t, execErr, "Exec")
+			require.NoError(t, batchErr, "batch")
+
+			read := func(src string) (text sql.NullString, octets sql.NullInt64, tail int) {
+				require.NoError(t, conn.QueryRowContext(ctx,
+					"SELECT CAST(v AS VARCHAR(100) CHARACTER SET OCTETS), OCTET_LENGTH(v), tail FROM "+table+" WHERE src = ?", src).
+					Scan(&text, &octets, &tail))
+				return
+			}
+			execText, execOctets, _ := read("exec")
+			batchText, batchOctets, tail := read("batch")
+			require.Equal(t, execText, batchText)
+			require.Equal(t, execOctets, batchOctets)
+			require.Equal(t, 77, tail)
+		})
+	}
+}
+
+// Several rows of one batch, with values of different Go types and NULL in one column.
+func TestBatchMixedRows(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_mixed_")
+	requireBatchSupport(t, db)
+	db.SetMaxOpenConns(1)
+	mustExec(t, ctx, db, "CREATE TABLE t_mixed (id INTEGER, i INT128, d DECFLOAT(34), n NUMERIC(38,3))")
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	require.NoError(t, conn.Raw(func(dc any) error {
+		b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "INSERT INTO t_mixed VALUES (?, ?, ?, ?)", BatchOptions{})
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		for _, row := range [][]driver.Value{
+			{int64(1), int64(5), "0.1", 1.5},
+			{int64(2), nil, nil, nil},
+			{int64(3), "-6", 0.25, "2.125"},
+			{int64(4), big.NewInt(7), int64(3), int64(4)},
+		} {
+			if err := b.Add(row...); err != nil {
+				return err
+			}
+		}
+		_, err = b.Exec(ctx)
+		return err
+	}))
+
+	rows, err := conn.QueryContext(ctx, "SELECT i, d, n FROM t_mixed ORDER BY id")
+	require.NoError(t, err)
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var i, d, n sql.NullString
+		require.NoError(t, rows.Scan(&i, &d, &n))
+		got = append(got, i.String+"|"+d.String+"|"+n.String)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []string{"5|0.1|1.500", "||", "-6|0.25|2.125", "7|3|4.000"}, got)
+}

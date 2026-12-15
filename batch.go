@@ -119,7 +119,7 @@ func (fc *firebirdsqlConn) PrepareBatch(ctx context.Context, sql string, opts Ba
 	if xs == nil {
 		xs = []xSQLVAR{}
 	}
-	stmt.inputXsqlda = xs
+	stmt.inputXsqlda = batchMessageVars(xs)
 
 	if err := validateBatchStatement(stmt); err != nil {
 		_ = stmt.Close()
