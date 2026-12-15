@@ -26,6 +26,7 @@ package firebirdsql
 import (
 	"context"
 	"database/sql/driver"
+	"fmt"
 )
 
 // ExecImmediate executes SQL without preparing a statement (op_execute_immediate).
@@ -63,6 +64,10 @@ func (fc *firebirdsqlConn) ExecImmediate(ctx context.Context, sql string) error 
 
 func (p *wireProtocol) opExecuteImmediate(transHandle int32, sql string) error {
 	p.debugPrint("opExecuteImmediate")
+	sql, err := p.encodeString(sql)
+	if err != nil {
+		return fmt.Errorf("firebirdsql: query: %w", err)
+	}
 	p.packInt(op_execute_immediate)
 	p.packInt(transHandle)
 	p.packInt(0) // statement
@@ -70,6 +75,6 @@ func (p *wireProtocol) opExecuteImmediate(transHandle int32, sql string) error {
 	p.packString(sql)
 	p.packBytes(nil) // items
 	p.packInt(0)     // buffer length
-	_, err := p.sendPackets()
+	_, err = p.sendPackets()
 	return err
 }

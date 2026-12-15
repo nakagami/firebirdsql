@@ -174,7 +174,9 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		if err != nil {
 			return nil, err
 		}
-		s = p.encodeString(s)
+		if s, err = p.encodeString(s); err != nil {
+			return nil, err
+		}
 		b := []byte(s)
 		if x.sqllen > 0 && len(b) > x.sqllen {
 			b = b[:x.sqllen]
@@ -205,7 +207,9 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		if err != nil {
 			return nil, err
 		}
-		s = p.encodeString(s)
+		if s, err = p.encodeString(s); err != nil {
+			return nil, err
+		}
 		return []byte(s), nil
 	}
 }

@@ -224,8 +224,9 @@ func (p *wireProtocol) packBytes(b []byte) {
 	p.buf = append(p.buf, xdrBytes(b)...)
 }
 
+// packString packs s as it is. Text in the connection charset goes through encodeString first.
 func (p *wireProtocol) packString(s string) {
-	p.buf = append(p.buf, xdrBytes([]byte(p.encodeString(s)))...)
+	p.packBytes([]byte(s))
 }
 
 func (p *wireProtocol) appendBytes(bs []byte) {
@@ -1317,6 +1318,10 @@ func advertisedProtocols(wireCompress bool) []string {
 
 func (p *wireProtocol) opConnect(dbName string, user string, password string, options map[string]string, clientPublic *big.Int) error {
 	p.debugPrint("opConnect")
+	dbName, err := p.encodeString(dbName)
+	if err != nil {
+		return err
+	}
 	mode, err := parseWireCryptMode(options["wire_crypt"])
 	if err != nil {
 		return err
@@ -1408,12 +1413,16 @@ func (p *wireProtocol) appendExecuteTrailers() {
 
 func (p *wireProtocol) opCreate(dbName string, user string, password string, role string) error {
 	p.debugPrint("opCreate")
+	dbName, err := p.encodeString(dbName)
+	if err != nil {
+		return err
+	}
 
 	p.packInt(op_create)
 	p.packInt(0) // Database Object ID
 	p.packString(dbName)
 	p.packBytes(p.createDPB(user, password, role))
-	_, err := p.sendPackets()
+	_, err = p.sendPackets()
 	return err
 }
 
@@ -1494,6 +1503,10 @@ func (p *wireProtocol) appendClientInfoDPB(dpb []byte) []byte {
 
 func (p *wireProtocol) opAttach(dbName string, user string, password string, role string) error {
 	p.debugPrint("opAttach")
+	dbName, err := p.encodeString(dbName)
+	if err != nil {
+		return err
+	}
 	encode := []byte(p.charset)
 	userBytes := []byte(strings.ToUpper(user))
 	roleBytes := []byte(role)
@@ -2384,8 +2397,11 @@ func (p *wireProtocol) paramsToBlr(transHandle int32, params []driver.Value, pro
 		}
 		switch f := param.(type) {
 		case string:
-			f = p.encodeString(f)
-			b := str_to_bytes(f)
+			s, err := p.encodeString(f)
+			if err != nil {
+				return nil, nil, fmt.Errorf("firebirdsql: parameter %d: %w", i+1, err)
+			}
+			b := str_to_bytes(s)
 			if len(b) < MAX_CHAR_LENGTH {
 				blr, v = _bytesToBlr(b)
 			} else {
@@ -2553,11 +2569,10 @@ func (p *wireProtocol) opCancel(kind int) error {
 	return err
 }
 
-func (p *wireProtocol) encodeString(str string) string {
-	if v, ok := encodeCharset(str, p.charset); ok {
-		return v
-	}
-	return str
+// encodeString converts str to the connection charset. Call it before packing a
+// request: an error must not leave half a packet in the buffer.
+func (p *wireProtocol) encodeString(str string) (string, error) {
+	return encodeCharset(str, p.charset)
 }
 
 func (p *wireProtocol) opServiceAttach() error {

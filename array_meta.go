@@ -352,7 +352,10 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 		if err != nil {
 			return nil, err
 		}
-		enc := []byte(p.encodeString(s))
+		enc, err := p.encodeString(s)
+		if err != nil {
+			return nil, err
+		}
 		if len(enc) > int(meta.Length) {
 			return nil, fmt.Errorf("value %q too long for CHAR(%d) array element", s, meta.Length)
 		}
@@ -367,7 +370,10 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 		if err != nil {
 			return nil, err
 		}
-		enc := []byte(p.encodeString(s))
+		enc, err := p.encodeString(s)
+		if err != nil {
+			return nil, err
+		}
 		if len(enc) > int(meta.Length) {
 			return nil, fmt.Errorf("value %q too long for VARCHAR(%d) array element", s, meta.Length)
 		}
