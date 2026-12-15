@@ -74,6 +74,12 @@ func TestUnencodableTextFails(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 
+	var protocol int
+	require.NoError(t, conn.Raw(func(dc any) error {
+		protocol = dc.(*firebirdsqlConn).ProtocolVersion()
+		return nil
+	}))
+
 	exec := func(query string, args ...any) func() error {
 		return func() error {
 			_, err := conn.ExecContext(ctx, query, args...)
@@ -103,9 +109,6 @@ func TestUnencodableTextFails(t *testing.T) {
 			return fc.ExecImmediate(ctx, "INSERT INTO t_enc (id, s) VALUES (1, '"+bad+"')")
 		})},
 		{"batch", raw(func(fc *firebirdsqlConn) error {
-			if fc.wp.protocolVersion < PROTOCOL_VERSION16 {
-				t.Skip("batch needs protocol 16")
-			}
 			b, err := fc.PrepareBatch(ctx, insert, BatchOptions{})
 			require.NoError(t, err)
 			defer b.Close()
@@ -113,6 +116,9 @@ func TestUnencodableTextFails(t *testing.T) {
 		})},
 	}
 	for _, c := range cases {
+		if c.name == "batch" && protocol < PROTOCOL_VERSION16 {
+			continue
+		}
 		t.Run(c.name, func(t *testing.T) {
 			require.ErrorContains(t, c.run(), "cannot encode text in charset WIN1251")
 
