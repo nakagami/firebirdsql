@@ -80,8 +80,9 @@ func toStoredInt(arg driver.Value, x xSQLVAR) (int64, error) {
 	return v, nil
 }
 
-// scaleInt returns n / 10^scale, rounded half away from zero, and whether it fits int64.
-func scaleInt(n *big.Int, scale int) (int64, bool) {
+// scaleInt returns n / 10^scale, rounded half away from zero. ok is false if the result does
+// not fit int64.
+func scaleInt(n *big.Int, scale int) (v int64, ok bool) {
 	if scale <= 0 {
 		n = new(big.Int).Mul(n, pow10(-scale))
 		return n.Int64(), n.IsInt64()
@@ -96,7 +97,8 @@ func scaleInt(n *big.Int, scale int) (int64, bool) {
 	return n.Int64(), n.IsInt64()
 }
 
-func scaleFloat(f float64, scale int) (int64, bool) {
+// scaleFloat is scaleInt for a float64. ok is also false for NaN and infinity.
+func scaleFloat(f float64, scale int) (v int64, ok bool) {
 	f = math.Round(f * math.Pow10(-scale))
 	// 2^63 is the first float64 above the int64 range; NaN fails both comparisons
 	if !(f >= -(1<<63) && f < 1<<63) {
@@ -105,13 +107,14 @@ func scaleFloat(f float64, scale int) (int64, bool) {
 	return int64(f), true
 }
 
-// parseScaledInt reads a decimal number ("-12.34", "1.5e3") without going through float64.
-func parseScaledInt(s string, scale int) (int64, bool, error) {
+// parseScaledInt is scaleInt for a decimal number in text ("-12.34", "1.5e3"), without going
+// through float64. ok is false if s is a number but the result does not fit int64; err is set
+// if s is not a number.
+func parseScaledInt(s string, scale int) (v int64, ok bool, err error) {
 	const maxExponent = 10000 // far beyond any column, and the sums below can't overflow
 	errSyntax := fmt.Errorf("cannot parse text as a number")
 	mantissa, exponent := strings.TrimSpace(s), 0
 	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
-		var err error
 		if exponent, err = strconv.Atoi(mantissa[i+1:]); err != nil || exponent < -maxExponent || exponent > maxExponent {
 			return 0, false, errSyntax
 		}
@@ -143,7 +146,7 @@ func parseScaledInt(s string, scale int) (int64, bool, error) {
 	if negative {
 		n.Neg(n)
 	}
-	v, ok := scaleInt(n, -shift)
+	v, ok = scaleInt(n, -shift)
 	return v, ok, nil
 }
 
