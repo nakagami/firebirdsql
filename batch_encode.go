@@ -62,6 +62,43 @@ func (x *xSQLVAR) batchTextPad() byte {
 	return ' '
 }
 
+// batchDeref returns the value a pointer points to, and nil (NULL) for a nil pointer, as Exec
+// does. A pointer to a struct such as *big.Int is itself the value and stays.
+func batchDeref(arg driver.Value) driver.Value {
+	rv := reflect.ValueOf(arg)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil
+		}
+		if e := rv.Type().Elem(); e.Kind() == reflect.Struct && e != reflect.TypeOf(time.Time{}) {
+			break
+		}
+		rv = rv.Elem()
+		arg = rv.Interface()
+	}
+	return arg
+}
+
+// batchText returns the text of arg. A type without a text form (a slice, a struct) is an
+// error: toString would store its Go representation.
+func batchText(arg driver.Value) (string, error) {
+	if _, ok := arg.(fmt.Stringer); ok {
+		return toString(arg)
+	}
+	rv := reflect.ValueOf(arg)
+	switch rv.Kind() {
+	case reflect.String, reflect.Bool, reflect.Float32, reflect.Float64,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return toString(arg)
+	case reflect.Slice:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return string(rv.Bytes()), nil
+		}
+	}
+	return "", fmt.Errorf("cannot convert %T to text", arg)
+}
+
 func calculateBatchMessageLength(xsqlda []xSQLVAR) int {
 	length := 0
 	for _, x := range xsqlda {
@@ -103,6 +140,7 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 	nullBytes := make([]byte, n)
 	fieldBufs := make([][]byte, len(args))
 	for i, arg := range args {
+		arg = batchDeref(arg)
 		if arg == nil {
 			nullBytes[i/8] |= 1 << (uint(i) % 8)
 			continue
@@ -195,7 +233,7 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		}
 		return []byte{0}, nil
 	case SQL_TYPE_TEXT, SQL_TYPE_VARYING:
-		s, err := toString(arg)
+		s, err := batchText(arg)
 		if err != nil {
 			return nil, err
 		}

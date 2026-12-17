@@ -28,6 +28,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"strings"
@@ -192,4 +193,57 @@ func TestBatchMixedRows(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	require.Equal(t, []string{"5|0.1|1.500", "||", "-6|0.25|2.125", "7|3|4.000"}, got)
+}
+
+// A pointer is stored as the value it points to, and a value without a text form is refused.
+// The batch used to store the address or the Go representation.
+func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_ptr_")
+	requireBatchSupport(t, db)
+	db.SetMaxOpenConns(1)
+	mustExec(t, ctx, db, "CREATE TABLE t_ptr (s VARCHAR(80), i INTEGER, ts TIMESTAMP, n INT128)")
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	text, number, at := "hi", int64(42), time.Date(2024, 7, 1, 12, 30, 15, 0, time.UTC)
+	textPtr := &text
+	var nilText *string
+	var nilBig *big.Int
+	cases := []struct {
+		name, column string
+		value        driver.Value
+		want         string // "" is NULL
+		fails        bool
+	}{
+		{"*string", "s", &text, "hi", false},
+		{"**string", "s", &textPtr, "hi", false},
+		{"nil *string", "s", nilText, "", false},
+		{"*int64", "i", &number, "42", false},
+		{"*time.Time", "ts", &at, "2024-07-01 12:30:15.0000", false},
+		{"*big.Int", "n", big.NewInt(7), "7", false},
+		{"nil *big.Int", "n", nilBig, "", false},
+		{"*int64 as text", "n", &number, "42", false},
+		{"named bytes", "s", json.RawMessage("{}"), "{}", false},
+		{"[]int", "s", []int{1, 2}, "", true},
+		{"map", "s", map[string]int{"a": 1}, "", true},
+		{"struct", "s", struct{ A int }{1}, "", true},
+		{"*struct", "s", &struct{ A int }{1}, "", true},
+		{"[]int into INT128", "n", []int{1, 2}, "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mustExec(t, ctx, conn, "DELETE FROM t_ptr")
+			err := batchInsert(ctx, conn, "INSERT INTO t_ptr ("+c.column+") VALUES (?)", c.value)
+			if c.fails {
+				require.ErrorContains(t, err, "batch parameter 1: cannot convert")
+				return
+			}
+			require.NoError(t, err)
+			var got sql.NullString
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST("+c.column+" AS VARCHAR(80)) FROM t_ptr").Scan(&got))
+			require.Equal(t, sql.NullString{String: c.want, Valid: c.want != ""}, got)
+		})
+	}
 }
