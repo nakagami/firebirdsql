@@ -29,6 +29,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -195,6 +196,81 @@ func TestBatchMixedRows(t *testing.T) {
 	require.Equal(t, []string{"5|0.1|1.500", "||", "-6|0.25|2.125", "7|3|4.000"}, got)
 }
 
+// batchValuer has both methods: Exec stores the result of Value.
+type batchValuer struct{}
+
+func (batchValuer) Value() (driver.Value, error) { return "value", nil }
+func (batchValuer) String() string               { return "string" }
+
+type batchFailingValuer struct{}
+
+func (batchFailingValuer) Value() (driver.Value, error) { return nil, errBatchValuer }
+
+var errBatchValuer = errors.New("no value")
+
+func TestBatchValuerError(t *testing.T) {
+	p := &wireProtocol{}
+	_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_VARYING, sqllen: 10}}, []driver.Value{batchFailingValuer{}})
+	require.ErrorIs(t, err, errBatchValuer)
+	require.ErrorContains(t, err, "batch parameter 1")
+}
+
+// A time.Time in a text column must be text the server can cast back to the same instant. The
+// batch used to store time.Time.String, with the monotonic clock of time.Now.
+func TestBatchTimeAsText(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_time_text_")
+	requireBatchSupport(t, db)
+	db.SetMaxOpenConns(1)
+	mustExec(t, ctx, db, "CREATE TABLE t_time_text (s VARCHAR(80))")
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	at := time.Date(2024, 7, 1, 12, 30, 15, 123400000, time.UTC)
+	now := time.Now()
+	cases := []struct {
+		name string
+		in   time.Time
+		want string // "" is not checked
+	}{
+		{"UTC", at, "2024-07-01 12:30:15.1234 UTC"},
+		{"region", at.In(berlin), "2024-07-01 14:30:15.1234 +02:00"},
+		{"offset", at.In(time.FixedZone("", -(3*3600 + 1800))), "2024-07-01 09:00:15.1234 -03:30"},
+		{"abbreviation with another offset", at.In(time.FixedZone("EST", 0)), "2024-07-01 12:30:15.1234 +00:00"},
+		{"offset with seconds", at.In(time.FixedZone("LMT", 3208)), "2024-07-01 12:30:15.1234 UTC"},
+		{"time.Now", now, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mustExec(t, ctx, conn, "DELETE FROM t_time_text")
+			require.NoError(t, batchInsert(ctx, conn, "INSERT INTO t_time_text VALUES (?)", c.in))
+			var text string
+			var back time.Time
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"SELECT s, CAST(s AS TIMESTAMP WITH TIME ZONE) FROM t_time_text").Scan(&text, &back))
+			if c.want != "" {
+				require.Equal(t, c.want, text)
+			}
+			require.WithinDuration(t, c.in, back, 100*time.Microsecond)
+		})
+	}
+
+	t.Run("time of day", func(t *testing.T) {
+		mustExec(t, ctx, conn, "DELETE FROM t_time_text")
+		clock, err := time.Parse("15:04:05", "12:30:15")
+		require.NoError(t, err)
+		require.NoError(t, batchInsert(ctx, conn, "INSERT INTO t_time_text VALUES (?)", clock))
+		var text, back string
+		require.NoError(t, conn.QueryRowContext(ctx,
+			"SELECT s, CAST(CAST(CAST(s AS TIME WITH TIME ZONE) AT TIME ZONE 'UTC' AS TIME) AS VARCHAR(20)) FROM t_time_text").Scan(&text, &back))
+		require.Equal(t, "12:30:15.0000 UTC", text)
+		require.Equal(t, "12:30:15.0000", back)
+	})
+}
+
 // A pointer is stored as the value it points to, and a value without a text form is refused.
 // The batch used to store the address or the Go representation.
 func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
@@ -226,6 +302,17 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 		{"nil *big.Int", "n", nilBig, "", false},
 		{"*int64 as text", "n", &number, "42", false},
 		{"named bytes", "s", json.RawMessage("{}"), "{}", false},
+		{"bool", "s", true, "TRUE", false},
+		{"*bool", "s", new(bool), "FALSE", false},
+		{"NullString", "s", sql.NullString{String: "hi", Valid: true}, "hi", false},
+		{"*NullString", "s", &sql.NullString{String: "hi", Valid: true}, "hi", false},
+		{"NULL NullString", "s", sql.NullString{}, "", false},
+		{"nil *NullString", "s", (*sql.NullString)(nil), "", false},
+		{"NullInt64", "i", sql.NullInt64{Int64: 42, Valid: true}, "42", false},
+		{"NullInt64 into INT128", "n", sql.NullInt64{Int64: 42, Valid: true}, "42", false},
+		{"NullTime", "ts", sql.NullTime{Time: at, Valid: true}, "2024-07-01 12:30:15.0000", false},
+		{"NullBool as text", "s", sql.NullBool{Bool: true, Valid: true}, "TRUE", false},
+		{"Valuer before Stringer", "s", batchValuer{}, "value", false},
 		{"[]int", "s", []int{1, 2}, "", true},
 		{"map", "s", map[string]int{"a": 1}, "", true},
 		{"struct", "s", struct{ A int }{1}, "", true},

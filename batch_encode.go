@@ -62,32 +62,51 @@ func (x *xSQLVAR) batchTextPad() byte {
 	return ' '
 }
 
-// batchDeref returns the value a pointer points to, and nil (NULL) for a nil pointer, as Exec
-// does. A pointer to a struct such as *big.Int is itself the value and stays.
-func batchDeref(arg driver.Value) driver.Value {
-	rv := reflect.ValueOf(arg)
-	for rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return nil
+// batchArg resolves arg as Exec does: a driver.Valuer to its value, a pointer to what it points
+// to, and a nil pointer to nil (NULL). A pointer to a struct such as *big.Int is itself the
+// value and stays.
+func batchArg(arg driver.Value) (driver.Value, error) {
+	for {
+		rv := reflect.ValueOf(arg)
+		isNil := rv.Kind() == reflect.Pointer && rv.IsNil()
+		if v, ok := arg.(driver.Valuer); ok {
+			// calling a value receiver through a nil pointer would panic
+			if isNil && rv.Type().Elem().Implements(valuerType) {
+				return nil, nil
+			}
+			return v.Value()
 		}
-		if e := rv.Type().Elem(); e.Kind() == reflect.Struct && e != reflect.TypeOf(time.Time{}) {
-			break
+		if rv.Kind() != reflect.Pointer {
+			return arg, nil
 		}
-		rv = rv.Elem()
-		arg = rv.Interface()
+		if isNil {
+			return nil, nil
+		}
+		e := rv.Type().Elem()
+		if e.Kind() == reflect.Struct && e != reflect.TypeOf(time.Time{}) && !e.Implements(valuerType) {
+			return arg, nil
+		}
+		arg = rv.Elem().Interface()
 	}
-	return arg
 }
 
 // batchText returns the text of arg. A type without a text form (a slice, a struct) is an
 // error: toString would store its Go representation.
 func batchText(arg driver.Value) (string, error) {
+	if t, ok := arg.(time.Time); ok {
+		return batchTimeText(t), nil
+	}
 	if _, ok := arg.(fmt.Stringer); ok {
 		return toString(arg)
 	}
 	rv := reflect.ValueOf(arg)
 	switch rv.Kind() {
-	case reflect.String, reflect.Bool, reflect.Float32, reflect.Float64,
+	case reflect.Bool: // as the server writes it
+		if rv.Bool() {
+			return "TRUE", nil
+		}
+		return "FALSE", nil
+	case reflect.String, reflect.Float32, reflect.Float64,
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return toString(arg)
@@ -97,6 +116,24 @@ func batchText(arg driver.Value) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("cannot convert %T to text", arg)
+}
+
+// batchTimeText returns t as text that the server can cast back to the same instant. A value
+// without a date (time.Parse gives year 0) is a time of day.
+func batchTimeText(t time.Time) string {
+	layout := "2006-01-02 15:04:05.0000"
+	if t.Year() == 0 {
+		layout = "15:04:05.0000"
+		t = time.Date(timeTzBaseDate.Year(), timeTzBaseDate.Month(), timeTzBaseDate.Day(),
+			t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	}
+	if _, offset := t.Zone(); offset%60 != 0 { // the server has no seconds in an offset
+		t = t.UTC()
+	}
+	if t.Location() == time.UTC {
+		return t.Format(layout + " UTC")
+	}
+	return t.Format(layout + " -07:00")
 }
 
 func calculateBatchMessageLength(xsqlda []xSQLVAR) int {
@@ -140,7 +177,10 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 	nullBytes := make([]byte, n)
 	fieldBufs := make([][]byte, len(args))
 	for i, arg := range args {
-		arg = batchDeref(arg)
+		arg, err := batchArg(arg)
+		if err != nil {
+			return nil, fmt.Errorf("firebirdsql: batch parameter %d: %w", i+1, err)
+		}
 		if arg == nil {
 			nullBytes[i/8] |= 1 << (uint(i) % 8)
 			continue
