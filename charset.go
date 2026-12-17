@@ -103,15 +103,15 @@ func decodeCharset(raw []byte, charset string) (string, bool) {
 	return string(v), true
 }
 
-// encodeCharset converts str to charset. A charset without a converter returns str as is.
-func encodeCharset(str string, charset string) (string, error) {
+// encodeCharset converts str to charset. ok is false if the charset has no converter.
+func encodeCharset(str string, charset string) (v string, ok bool, err error) {
 	enc := charsetEncoding(charset)
 	if enc == nil {
-		return str, nil
+		return "", false, nil
 	}
-	v, err := enc.NewEncoder().String(str)
+	v, err = enc.NewEncoder().String(str)
 	if err != nil {
-		return "", fmt.Errorf("cannot encode text in charset %s: %w", charset, err)
+		return "", true, fmt.Errorf("cannot encode text in charset %s: %w", charset, err)
 	}
-	return v, nil
+	return v, true, nil
 }

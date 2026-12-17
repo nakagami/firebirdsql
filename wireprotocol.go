@@ -2572,7 +2572,14 @@ func (p *wireProtocol) opCancel(kind int) error {
 // encodeString converts str to the connection charset. Call it before packing a
 // request: an error must not leave half a packet in the buffer.
 func (p *wireProtocol) encodeString(str string) (string, error) {
-	return encodeCharset(str, p.charset)
+	v, ok, err := encodeCharset(str, p.charset)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return str, nil // UTF8, NONE or no converter: send as is
+	}
+	return v, nil
 }
 
 func (p *wireProtocol) opServiceAttach() error {

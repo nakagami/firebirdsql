@@ -36,24 +36,25 @@ import (
 func TestEncodeCharset(t *testing.T) {
 	cases := []struct {
 		name, charset, in, want string
-		wantErr                 bool
+		wantOK, wantErr         bool
 	}{
-		{"representable", "WIN1251", "Привет", "\xcf\xf0\xe8\xe2\xe5\xf2", false},
-		{"empty", "WIN1251", "", "", false},
-		{"not in a single-byte charset", "WIN1251", "чай ☕", "", true},
-		{"not in a multi-byte charset", "SJIS_0208", "☕", "", true},
-		{"not UTF-8", "WIN1251", "\xcf\xf0", "", true},
-		{"UTF8 has no converter", "UTF8", "☕", "☕", false},
-		{"NONE has no converter", "NONE", "\xcf\xf0", "\xcf\xf0", false},
+		{"representable", "WIN1251", "Привет", "\xcf\xf0\xe8\xe2\xe5\xf2", true, false},
+		{"empty", "WIN1251", "", "", true, false},
+		{"not in a single-byte charset", "WIN1251", "чай ☕", "", true, true},
+		{"not in a multi-byte charset", "SJIS_0208", "☕", "", true, true},
+		{"not UTF-8", "WIN1251", "\xcf\xf0", "", true, true},
+		{"UTF8 has no converter", "UTF8", "☕", "", false, false},
+		{"NONE has no converter", "NONE", "\xcf\xf0", "", false, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := encodeCharset(c.in, c.charset)
+			got, ok, err := encodeCharset(c.in, c.charset)
 			if c.wantErr {
 				require.ErrorContains(t, err, c.charset)
 			} else {
 				require.NoError(t, err)
 			}
+			require.Equal(t, c.wantOK, ok)
 			require.Equal(t, c.want, got)
 		})
 	}
