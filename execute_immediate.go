@@ -63,16 +63,16 @@ func (fc *firebirdsqlConn) ExecImmediate(ctx context.Context, sql string) error 
 }
 
 func (p *wireProtocol) opExecuteImmediate(transHandle int32, sql string) error {
-	p.debugPrint("opExecuteImmediate")
-	sql, err := p.encodeString(sql)
+	p.debugPrint("opExecuteImmediate: %s", sql)
+	encodedSQL, err := p.encodeString(sql)
 	if err != nil {
-		return fmt.Errorf("firebirdsql: query: %w", err)
+		return fmt.Errorf("firebirdsql: execute immediate SQL: %w", err)
 	}
 	p.packInt(op_execute_immediate)
 	p.packInt(transHandle)
 	p.packInt(0) // statement
 	p.packInt(3) // dialect
-	p.packString(sql)
+	p.packBytes(encodedSQL)
 	p.packBytes(nil) // items
 	p.packInt(0)     // buffer length
 	_, err = p.sendPackets()

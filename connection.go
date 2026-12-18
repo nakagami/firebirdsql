@@ -270,9 +270,14 @@ func (fc *firebirdsqlConn) query(ctx context.Context, query string, args []drive
 		return
 	}
 	rows, err = stmt.(*firebirdsqlStmt).query(ctx, args)
-	if err == nil {
-		rows.(*firebirdsqlRows).closeStmtOnClose = true
+	if err != nil {
+		// a bad connection is thrown away with its statements
+		if !errors.Is(err, driver.ErrBadConn) && fc.checkWire() == nil {
+			_ = stmt.Close()
+		}
+		return nil, err
 	}
+	rows.(*firebirdsqlRows).closeStmtOnClose = true
 	return
 }
 

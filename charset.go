@@ -25,6 +25,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 package firebirdsql
 
 import (
+	"errors"
 	"fmt"
 
 	"golang.org/x/text/encoding"
@@ -103,15 +104,18 @@ func decodeCharset(raw []byte, charset string) (string, bool) {
 	return string(v), true
 }
 
-// encodeCharset converts str to charset. ok is false if the charset has no converter.
-func encodeCharset(str string, charset string) (v string, ok bool, err error) {
+var errUnsupportedCharset = errors.New("unsupported charset")
+
+// encodeCharset converts str to charset. A charset without a converter returns
+// errUnsupportedCharset.
+func encodeCharset(str string, charset string) ([]byte, error) {
 	enc := charsetEncoding(charset)
 	if enc == nil {
-		return "", false, nil
+		return nil, errUnsupportedCharset
 	}
-	v, err = enc.NewEncoder().String(str)
+	b, err := enc.NewEncoder().Bytes([]byte(str))
 	if err != nil {
-		return "", true, fmt.Errorf("cannot encode text in charset %s: %w", charset, err)
+		return nil, fmt.Errorf("cannot encode text in charset %s: %w", charset, err)
 	}
-	return v, true, nil
+	return b, nil
 }
