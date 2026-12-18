@@ -136,11 +136,18 @@ func parseScaledInt(s string, scale int) (v int64, ok bool, err error) {
 	// The value is digits * 10^shift. Its magnitude decides the extreme cases, so that the
 	// text can't ask for a huge power of ten.
 	shift := exponent - len(fraction) - scale
-	switch magnitude := len(digits) + shift; {
+	magnitude := len(digits) + shift
+	switch {
 	case magnitude > 19: // the int64 range has 19 digits
 		return 0, false, nil
 	case magnitude < 0: // below 0.1
 		return 0, true, nil
+	}
+	// Only the first digit below the result decides the rounding, so a long fraction is cut
+	// before the big.Int arithmetic.
+	if keep := magnitude + 1; len(digits) > keep {
+		shift += len(digits) - keep
+		digits = digits[:keep]
 	}
 	n, _ := new(big.Int).SetString(digits, 10)
 	if negative {
