@@ -30,6 +30,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,6 +57,11 @@ func TestToStoredInt(t *testing.T) {
 		{numeric92, "1.005", 101, false},
 		{numeric92, "-1.005", -101, false},
 		{numeric92, "0.004", 0, false},
+		{numeric92, "1.00" + strings.Repeat("4", 100), 100, false},
+		{numeric92, "1.00" + strings.Repeat("9", 100), 101, false},
+		{numeric92, "-1.00" + strings.Repeat("5", 100), -101, false},
+		{numeric92, "0.005" + strings.Repeat("0", 100), 1, false},
+		{numeric92, "0.004" + strings.Repeat("9", 100), 0, false},
 		{numeric92, "1e-9999", 0, false},
 		{numeric92, "0e9999", 0, false},
 		{numeric92, int64(12), 1200, false},
@@ -76,6 +82,8 @@ func TestToStoredInt(t *testing.T) {
 		{numeric92, "1/2", 0, true},
 		{numeric92, "0x10", 0, true},
 		{numeric184, "922337203685477.5807", math.MaxInt64, false},
+		{numeric184, "922337203685477.58074999", math.MaxInt64, false},
+		{numeric184, "922337203685477.58075", 0, true},
 		{numeric184, "-922337203685477.5808", math.MinInt64, false},
 		{numeric184, "922337203685477.5808", 0, true},
 		{numeric184, int64(math.MaxInt64), 0, true},
@@ -96,6 +104,43 @@ func TestToStoredInt(t *testing.T) {
 			require.Equal(t, c.want, got)
 		})
 	}
+}
+
+// A value out of range is refused by Add, and the batch keeps its other rows.
+func TestBatchAddRefusesOutOfRange(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_range_",
+		"CREATE TABLE t_range (id INTEGER, n NUMERIC(4,2))")
+	requireBatchSupport(t, db)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	require.NoError(t, conn.Raw(func(dc any) error {
+		b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "INSERT INTO t_range VALUES (?, ?)", BatchOptions{})
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		if err := b.Add(int64(1), "327.67"); err != nil {
+			return err
+		}
+		pending := b.PendingBytes()
+		err = b.Add(int64(2), "327.68")
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			return fmt.Errorf("Add: %v", err)
+		}
+		if b.PendingBytes() != pending {
+			return fmt.Errorf("pending bytes %d, want %d", b.PendingBytes(), pending)
+		}
+		_, err = b.Exec(ctx)
+		return err
+	}))
+	var n int
+	var s string
+	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), CAST(MAX(n) AS VARCHAR(10)) FROM t_range").Scan(&n, &s))
+	require.Equal(t, 1, n)
+	require.Equal(t, "327.67", s)
 }
 
 // The number a batch stores must be the number db.Exec stores, or both must refuse it.
@@ -127,6 +172,7 @@ func TestBatchNumericLikeExec(t *testing.T) {
 		"NUMERIC(4,2)": {"12.34", "-12.345", int64(12), 12.34, "327.67", "327.68", int64(400)},
 		"NUMERIC(9,2)": {"12.34", "5.5", "-0.05", "1.005", "-1.005", "1.5e3", " 7.1 ", int64(550), int64(-12),
 			12.34, -12.34, 0.1, 1.115, 12.345, 2.675, "21474836.47", "21474836.48", 1e10, "abc", ""},
+		"DECIMAL(18,2)": {float64(9007199254740991), int64(9007199254740991)},
 		"DECIMAL(18,4)": {"12345678901234.5678", "-12345678901234.5678", int64(550), 0.00005, "922337203685477.5807",
 			"922337203685477.5808"},
 		"SMALLINT": {int64(32767), int64(-32768), int64(32768), "5", "5.5", 2.5, -2.5, 1.4},
