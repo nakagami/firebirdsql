@@ -405,6 +405,13 @@ func newFirebirdsqlStmt(fc *firebirdsqlConn, query string) (stmt *firebirdsqlStm
 	stmt.fc = fc
 	stmt.queryString = query
 
+	fc.wp.debugPrint("prepare: %s", query)
+	// before the allocate, so that a failure leaves no statement on the server
+	encodedQuery, err := fc.wp.encodeString(query)
+	if err != nil {
+		return nil, fmt.Errorf("firebirdsql: prepare SQL: %w", err)
+	}
+
 	err = stmt.fc.wp.opAllocateStatement()
 	if err != nil {
 		return nil, err
@@ -420,7 +427,7 @@ func newFirebirdsqlStmt(fc *firebirdsqlConn, query string) (stmt *firebirdsqlStm
 		}
 	}
 
-	err = stmt.fc.wp.opPrepareStatement(stmt.stmtHandle, stmt.fc.tx.transHandle, query)
+	err = stmt.fc.wp.opPrepareStatement(stmt.stmtHandle, stmt.fc.tx.transHandle, encodedQuery)
 	if err != nil {
 		return nil, err
 	}

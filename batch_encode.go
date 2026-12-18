@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -81,7 +82,7 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 		}
 		b, err := p.encodeBatchField(xsqlda[i], arg)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("firebirdsql: parameter %d: %w", i+1, err)
 		}
 		fieldBufs[i] = b
 	}
@@ -170,12 +171,10 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		}
 		return []byte{0}, nil
 	case SQL_TYPE_TEXT, SQL_TYPE_VARYING:
-		s, err := toString(arg)
+		b, err := p.encodeText(arg)
 		if err != nil {
 			return nil, err
 		}
-		s = p.encodeString(s)
-		b := []byte(s)
 		if x.sqllen > 0 && len(b) > x.sqllen {
 			b = b[:x.sqllen]
 		}
@@ -199,14 +198,9 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		}
 		return _convert_timestamp(t), nil
 	case SQL_TYPE_BLOB, SQL_TYPE_ARRAY:
-		return nil, fmt.Errorf("firebirdsql: batch does not support blob/array parameters")
+		return nil, errors.New("batch does not support blob/array parameters")
 	default:
-		s, err := toString(arg)
-		if err != nil {
-			return nil, err
-		}
-		s = p.encodeString(s)
-		return []byte(s), nil
+		return p.encodeText(arg)
 	}
 }
 
@@ -280,6 +274,18 @@ func toBool(v driver.Value) (bool, error) {
 	default:
 		return false, fmt.Errorf("cannot convert %T to bool", v)
 	}
+}
+
+// encodeText converts v to the connection charset. []byte is sent as is, as in paramsToBlr.
+func (p *wireProtocol) encodeText(v driver.Value) ([]byte, error) {
+	if b, ok := v.([]byte); ok {
+		return b, nil
+	}
+	s, err := toString(v)
+	if err != nil {
+		return nil, err
+	}
+	return p.encodeString(s)
 }
 
 func toString(v driver.Value) (string, error) {

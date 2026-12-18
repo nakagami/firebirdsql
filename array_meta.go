@@ -348,13 +348,12 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 		}
 		return b8[:4], nil
 	case SQL_TYPE_TEXT:
-		s, err := toString(e)
+		enc, err := p.encodeText(e)
 		if err != nil {
 			return nil, err
 		}
-		enc := []byte(p.encodeString(s))
 		if len(enc) > int(meta.Length) {
-			return nil, fmt.Errorf("value %q too long for CHAR(%d) array element", s, meta.Length)
+			return nil, fmt.Errorf("value %q too long for CHAR(%d) array element", e, meta.Length)
 		}
 		out := make([]byte, roundUp4(int(meta.Length)))
 		for i := range out {
@@ -363,13 +362,12 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 		copy(out, enc)
 		return out, nil
 	case SQL_TYPE_VARYING:
-		s, err := toString(e)
+		enc, err := p.encodeText(e)
 		if err != nil {
 			return nil, err
 		}
-		enc := []byte(p.encodeString(s))
 		if len(enc) > int(meta.Length) {
-			return nil, fmt.Errorf("value %q too long for VARCHAR(%d) array element", s, meta.Length)
+			return nil, fmt.Errorf("value %q too long for VARCHAR(%d) array element", e, meta.Length)
 		}
 		out := make([]byte, 4+roundUp4(len(enc)))
 		binary.BigEndian.PutUint32(out[:4], uint32(len(enc)))
