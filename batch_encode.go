@@ -62,11 +62,14 @@ func (x *xSQLVAR) batchTextPad() byte {
 	return ' '
 }
 
+// batchMaxIndirections bounds batchArg: a pointer that points to itself never ends.
+const batchMaxIndirections = 32
+
 // batchArg resolves arg as Exec does: a driver.Valuer to its value, a pointer to what it points
-// to, and a nil pointer to nil (NULL). A pointer to a struct such as *big.Int is itself the
-// value and stays.
+// to, a nil pointer to nil (NULL), and a byte slice or array (net.IP, a sha256 sum) to []byte.
+// A pointer to a struct such as *big.Int is itself the value and stays.
 func batchArg(arg driver.Value) (driver.Value, error) {
-	for {
+	for range batchMaxIndirections {
 		rv := reflect.ValueOf(arg)
 		isNil := rv.Kind() == reflect.Pointer && rv.IsNil()
 		if v, ok := arg.(driver.Valuer); ok {
@@ -77,7 +80,7 @@ func batchArg(arg driver.Value) (driver.Value, error) {
 			return v.Value()
 		}
 		if rv.Kind() != reflect.Pointer {
-			return arg, nil
+			return batchBytes(rv, arg), nil
 		}
 		if isNil {
 			return nil, nil
@@ -88,16 +91,27 @@ func batchArg(arg driver.Value) (driver.Value, error) {
 		}
 		arg = rv.Elem().Interface()
 	}
+	return nil, fmt.Errorf("cannot resolve %T: more than %d pointers", arg, batchMaxIndirections)
 }
 
-// batchText returns the text of arg. A type without a text form (a slice, a struct) is an
+// batchBytes returns a byte slice or array as []byte, as CheckNamedValue does, and any other
+// value as it is.
+func batchBytes(rv reflect.Value, arg driver.Value) driver.Value {
+	if (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) || rv.Type().Elem().Kind() != reflect.Uint8 {
+		return arg
+	}
+	b := make([]byte, rv.Len())
+	reflect.Copy(reflect.ValueOf(b), rv)
+	return b
+}
+
+// batchText returns the text of arg. A basic kind is its value, as the standard converter in
+// Exec takes it, even with a String method (time.Duration is a number). A String method gives
+// the text of other types (*big.Int). A type without a text form (a slice, a struct) is an
 // error: toString would store its Go representation.
 func batchText(arg driver.Value) (string, error) {
 	if t, ok := arg.(time.Time); ok {
 		return batchTimeText(t), nil
-	}
-	if _, ok := arg.(fmt.Stringer); ok {
-		return toString(arg)
 	}
 	rv := reflect.ValueOf(arg)
 	switch rv.Kind() {
@@ -106,14 +120,19 @@ func batchText(arg driver.Value) (string, error) {
 			return "TRUE", nil
 		}
 		return "FALSE", nil
-	case reflect.String, reflect.Float32, reflect.Float64,
-		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return toString(arg)
-	case reflect.Slice:
-		if rv.Type().Elem().Kind() == reflect.Uint8 {
-			return string(rv.Bytes()), nil
-		}
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float32:
+		return fmt.Sprint(float32(rv.Float())), nil
+	case reflect.Float64:
+		return fmt.Sprint(rv.Float()), nil
+	}
+	if s, ok := arg.(fmt.Stringer); ok {
+		return s.String(), nil
 	}
 	return "", fmt.Errorf("cannot convert %T to text", arg)
 }
@@ -273,12 +292,14 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		}
 		return []byte{0}, nil
 	case SQL_TYPE_TEXT, SQL_TYPE_VARYING:
-		s, err := batchText(arg)
-		if err != nil {
-			return nil, err
+		b, ok := arg.([]byte) // bytes are sent as they are
+		if !ok {
+			s, err := batchText(arg)
+			if err != nil {
+				return nil, err
+			}
+			b = []byte(p.encodeString(s))
 		}
-		s = p.encodeString(s)
-		b := []byte(s)
 		if len(b) > x.sqllen {
 			// like the server, drop padding but never data
 			if len(bytes.TrimRight(b[x.sqllen:], string(x.batchTextPad()))) > 0 {

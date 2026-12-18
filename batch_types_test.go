@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,7 @@ func TestBatchStoresLikeExec(t *testing.T) {
 	require.NoError(t, err)
 	at := time.Date(2024, 7, 1, 12, 30, 15, 123400000, time.UTC)
 	const maxInt128 = "170141183460469231731687303715884105727"
+	code := batchCode(7)
 
 	cases := []struct {
 		column string
@@ -116,6 +118,10 @@ func TestBatchStoresLikeExec(t *testing.T) {
 		{"CHAR(4) CHARACTER SET OCTETS", []byte{1, 2}, false},
 		{"CHAR(4) CHARACTER SET OCTETS", []byte{1, 2, 3, 4, 5}, true},
 		{"VARCHAR(2) CHARACTER SET OCTETS", []byte{1, 2, 3}, true},
+		{"CHAR(4) CHARACTER SET OCTETS", net.IP{1, 2, 3, 4}, false},
+		{"CHAR(4) CHARACTER SET OCTETS", [4]byte{1, 2, 3, 4}, false},
+		{"VARCHAR(30)", 1500 * time.Millisecond, false},
+		{"VARCHAR(30)", &code, false},
 	}
 	for i, c := range cases {
 		name := fmt.Sprintf("%s/%v", c.column, c.value)
@@ -194,6 +200,83 @@ func TestBatchMixedRows(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	require.Equal(t, []string{"5|0.1|1.500", "||", "-6|0.25|2.125", "7|3|4.000"}, got)
+}
+
+// batchCode has a String method on the pointer: Exec stores the number.
+type batchCode int
+
+func (*batchCode) String() string { return "code" }
+
+// Bytes go as they are, also when the connection charset would convert the same text.
+func TestBatchBytesAsIs(t *testing.T) {
+	ctx := context.Background()
+	_, dsn, _ := createTestDatabaseWithDDL(t, "test_batch_bytes_",
+		"CREATE TABLE t_bytes (src VARCHAR(5), b VARCHAR(4) CHARACTER SET OCTETS, s VARCHAR(4) CHARACTER SET WIN1252)")
+	db := openTestDatabase(t, dsn+"?charset=WIN1252")
+	requireBatchSupport(t, db)
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	raw := []byte{0xc3, 0xa9} // "é" in UTF-8, 0xe9 in WIN1252
+	const query = "INSERT INTO t_bytes (src, b, s) VALUES (?, ?, ?)"
+	_, err = conn.ExecContext(ctx, query, "exec", raw, "é")
+	require.NoError(t, err)
+	require.NoError(t, batchInsert(ctx, conn, query, "batch", raw, "é"))
+
+	for _, src := range []string{"exec", "batch"} {
+		var b []byte
+		var s string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT b, s FROM t_bytes WHERE src = ?", src).Scan(&b, &s))
+		require.Equal(t, raw, b, src)
+		require.Equal(t, "é", s, src)
+	}
+}
+
+// Text longer than the column is refused by Add, and the batch keeps its other rows.
+func TestBatchAddRefusesLongText(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_long_",
+		"CREATE TABLE t_long (id INTEGER, s VARCHAR(3) CHARACTER SET NONE)")
+	requireBatchSupport(t, db)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	require.NoError(t, conn.Raw(func(dc any) error {
+		b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "INSERT INTO t_long VALUES (?, ?)", BatchOptions{})
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		if err := b.Add(int64(1), "abc"); err != nil {
+			return err
+		}
+		pending := b.PendingBytes()
+		err = b.Add(int64(2), "abcd")
+		if err == nil || !strings.Contains(err.Error(), "batch parameter 2: text of 4 bytes is too long") {
+			return fmt.Errorf("Add: %v", err)
+		}
+		if b.PendingBytes() != pending {
+			return fmt.Errorf("pending bytes %d, want %d", b.PendingBytes(), pending)
+		}
+		_, err = b.Exec(ctx)
+		return err
+	}))
+	var n int
+	var s string
+	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), MAX(s) FROM t_long").Scan(&n, &s))
+	require.Equal(t, 1, n)
+	require.Equal(t, "abc", s)
+}
+
+func TestBatchArgSelfPointer(t *testing.T) {
+	var a any
+	a = &a
+	p := &wireProtocol{}
+	_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_VARYING, sqllen: 10}}, []driver.Value{a})
+	require.ErrorContains(t, err, "batch parameter 1: cannot resolve")
 }
 
 // batchValuer has both methods: Exec stores the result of Value.
