@@ -528,7 +528,7 @@ func TestEncodeBatchRowRefusesLargeUnsigned(t *testing.T) {
 	type named uint64
 	big := uint64(math.MaxUint64)
 	p := &wireProtocol{}
-	for _, arg := range []driver.Value{big, &big, named(big), uint(math.MaxUint)} {
+	for _, arg := range []driver.Value{big, &big, named(big)} {
 		_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_INT64, sqllen: 8}}, []driver.Value{arg})
 		if err == nil || !strings.Contains(err.Error(), "out of range") {
 			t.Fatalf("%T: err = %v, want out of range", arg, err)

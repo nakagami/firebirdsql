@@ -428,6 +428,7 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 		{"uint64 over int64 into INT128", "n", uint64(math.MaxUint64), "18446744073709551615", false},
 		{"[]namedByte", "s", []batchByte("ABCD"), "ABCD", false},
 		{"[4]namedByte", "s", [4]batchByte{'A', 'B', 'C', 'D'}, "ABCD", false},
+		{"integral *big.Float into INT128", "n", big.NewFloat(1 << 60), "1152921504606846976", false},
 		{"*big.Float", "d", float, "1.23456789012345678901234567890123", false},
 		{"[]int", "s", []int{1, 2}, "", true},
 		{"map", "s", map[string]int{"a": 1}, "", true},

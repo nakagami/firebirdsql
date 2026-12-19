@@ -165,6 +165,12 @@ func batchText(arg driver.Value) (string, error) {
 // batchIntegralFloat returns all digits of a float without a fraction in the INT128 range.
 // The shortest text of float64(1<<60) is 1.152921504606847e+18, another integer.
 func batchIntegralFloat(arg driver.Value) (string, bool) {
+	if f, ok := arg.(*big.Float); ok {
+		if !f.IsInt() || f.MantExp(nil) > 128 {
+			return "", false
+		}
+		return f.Text('f', 0), true
+	}
 	rv := reflect.ValueOf(arg)
 	if !rv.CanFloat() {
 		return "", false
