@@ -303,7 +303,7 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		b.releaseBeforeFree()
 		// The rows before the failed one are stored: do not let Close commit them.
 		if b.fc.tx.isAutocommit && b.fc.checkWire() == nil {
-			_ = b.fc.tx.Rollback()
+			b.rollback()
 		}
 		return nil, err
 	}
@@ -339,7 +339,7 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 
 	if b.fc.tx.isAutocommit {
 		if batchErr != nil {
-			_ = b.fc.tx.Rollback()
+			b.rollback()
 		} else if cerr := b.fc.tx.commitRetaining(ctx); cerr != nil {
 			return res, cerr
 		}
@@ -349,6 +349,14 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return res, batchErr
 	}
 	return res, nil
+}
+
+// rollback undoes a failed batch in autocommit mode. If it fails, the state of the
+// transaction is unknown, and the connection must not be used again.
+func (b *PreparedBatch) rollback() {
+	if err := b.fc.tx.Rollback(); err != nil {
+		b.fc.wp.desynced = true
+	}
 }
 
 // Cancel clears local queue and releases the server batch (op_batch_rls).

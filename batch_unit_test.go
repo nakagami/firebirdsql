@@ -30,6 +30,7 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -467,5 +468,43 @@ func TestBatchExecBeginHonoursContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Exec is still waiting for the server")
+	}
+}
+
+// The server refuses the whole batch: the transaction is rolled back, and Close must not
+// commit the ended transaction. If the rollback is refused too, the connection is dropped.
+func TestBatchRefusedExecRollsBack(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback refused %v", refused), func(t *testing.T) {
+			var f acceptFrame
+			f.opResponseFrame(0, nil, isc_arg_gds, ISCCancelled) // op_batch_exec
+			f.opResponseFrame(0, nil)                            // op_batch_rls
+			f.opResponseFrame(0, nil)                            // its op_ping
+			if refused {
+				f.opResponseFrame(0, nil, isc_arg_gds, ISCCancelled)
+			} else {
+				f.opResponseFrame(0, nil) // op_rollback
+			}
+			f.opResponseFrame(0, nil) // op_free_statement
+			fc, log := batchTestConn(f.bytes())
+			b := &PreparedBatch{fc: fc, stmt: &firebirdsqlStmt{fc: fc, stmtHandle: 2}, created: true}
+
+			if _, err := b.Exec(context.Background()); err == nil {
+				t.Fatal("Exec err = nil")
+			}
+			if fc.IsValid() == refused {
+				t.Fatalf("IsValid() = %v", fc.IsValid())
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("Close err = %v", err)
+			}
+			fc.wp.conn.writer.Flush()
+			if !log.sent(op_rollback) {
+				t.Fatal("no op_rollback sent")
+			}
+			if log.sent(op_commit_retaining) {
+				t.Fatal("op_commit_retaining sent for an ended transaction")
+			}
+		})
 	}
 }
