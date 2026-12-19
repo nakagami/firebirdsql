@@ -495,6 +495,18 @@ func TestBatchRefusedExecRollsBack(t *testing.T) {
 			if fc.IsValid() == refused {
 				t.Fatalf("IsValid() = %v", fc.IsValid())
 			}
+			if refused {
+				n := len(log.packets)
+				if err := b.Add(); err != nil { // only queues the row
+					t.Fatalf("Add err = %v", err)
+				}
+				if _, err := b.Exec(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+					t.Fatalf("second Exec err = %v, want driver.ErrBadConn", err)
+				}
+				if len(log.packets) != n {
+					t.Fatal("the second Exec wrote to a connection that must not be used")
+				}
+			}
 			if err := b.Close(); err != nil {
 				t.Fatalf("Close err = %v", err)
 			}

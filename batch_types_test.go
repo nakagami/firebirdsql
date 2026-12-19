@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"strings"
@@ -99,6 +100,7 @@ func TestBatchStoresLikeExec(t *testing.T) {
 		{"NUMERIC(38,2)", "-0.05", false},
 		{"NUMERIC(38,2)", int64(12), false},
 		{"NUMERIC(38,2)", 12.5, false},
+		{"NUMERIC(38,12)", float32(0.1), false},
 		{"DECFLOAT(16)", "1234567890.123456", false},
 		{"DECFLOAT(16)", "-1.5E+300", false},
 		{"DECFLOAT(34)", "1.234567890123456789012345678901234", false},
@@ -386,6 +388,7 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 
 	text, number, at := "hi", int64(42), time.Date(2024, 7, 1, 12, 30, 15, 0, time.UTC)
 	textPtr := &text
+	unsigned := uint32(42)
 	var nilText *string
 	var nilBig *big.Int
 	float, _, err := big.ParseFloat("1.23456789012345678901234567890123", 10, 128, big.ToNearestEven)
@@ -421,6 +424,8 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 		{"Valuer with nil Stringer", "s", batchValuerOf{(*batchStringer)(nil)}, "", false},
 		{"Valuer with named integer", "i", batchValuerOf{batchUint16(42)}, "42", false},
 		{"Valuer with uint32 into DOUBLE", "f", batchValuerOf{uint32(42)}, "42.00000000000000", false},
+		{"*uint32 into DOUBLE", "f", &unsigned, "42.00000000000000", false},
+		{"uint64 over int64 into INT128", "n", uint64(math.MaxUint64), "18446744073709551615", false},
 		{"[]namedByte", "s", []batchByte("ABCD"), "ABCD", false},
 		{"[4]namedByte", "s", [4]batchByte{'A', 'B', 'C', 'D'}, "ABCD", false},
 		{"*big.Float", "d", float, "1.23456789012345678901234567890123", false},

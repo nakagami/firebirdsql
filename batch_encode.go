@@ -89,7 +89,16 @@ func batchArg(arg driver.Value) (driver.Value, error) {
 			}
 			return driver.DefaultParameterConverter.ConvertValue(resolved)
 		}
-		if rv.Kind() != reflect.Pointer {
+		switch rv.Kind() {
+		case reflect.Pointer:
+		case reflect.Bool, reflect.String, reflect.Float32, reflect.Float64,
+			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			if rv.CanUint() && rv.Uint() > math.MaxInt64 {
+				return rv.Uint(), nil // Exec refuses it, but INT128 can hold it
+			}
+			return driver.DefaultParameterConverter.ConvertValue(arg)
+		default:
 			return batchBytes(rv, arg), nil
 		}
 		if isNil {
@@ -144,8 +153,6 @@ func batchText(arg driver.Value) (string, error) {
 		return strconv.FormatInt(rv.Int(), 10), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return strconv.FormatUint(rv.Uint(), 10), nil
-	case reflect.Float32:
-		return fmt.Sprint(float32(rv.Float())), nil
 	case reflect.Float64:
 		return fmt.Sprint(rv.Float()), nil
 	}

@@ -261,6 +261,9 @@ func (b *PreparedBatch) Flush(ctx context.Context) error {
 	if len(b.encodedRows) == 0 {
 		return nil
 	}
+	if err := b.fc.checkWire(); err != nil {
+		return err
+	}
 	if err := b.ensureCreated(); err != nil {
 		return err
 	}
@@ -283,6 +286,9 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return &BatchResult{}, nil
 	}
 
+	if err := b.fc.checkWire(); err != nil {
+		return nil, err
+	}
 	if b.fc.tx.needBegin { // a failed Exec rolled the transaction back
 		if err := b.fc.wp.withContextDeadline(ctx, b.fc.tx.begin); err != nil {
 			return nil, err
