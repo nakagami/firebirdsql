@@ -32,7 +32,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -518,5 +520,18 @@ func TestBatchRefusedExecRollsBack(t *testing.T) {
 				t.Fatal("op_commit_retaining sent for an ended transaction")
 			}
 		})
+	}
+}
+
+// A uint64 above the int64 range used to be stored as a negative number.
+func TestEncodeBatchRowRefusesLargeUnsigned(t *testing.T) {
+	type named uint64
+	big := uint64(math.MaxUint64)
+	p := &wireProtocol{}
+	for _, arg := range []driver.Value{big, &big, named(big), uint(math.MaxUint)} {
+		_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_INT64, sqllen: 8}}, []driver.Value{arg})
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("%T: err = %v, want out of range", arg, err)
+		}
 	}
 }

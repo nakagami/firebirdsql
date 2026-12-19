@@ -408,6 +408,9 @@ func toInt64(v driver.Value) (int64, error) {
 	case int64:
 		return t, nil
 	case uint:
+		if uint64(t) > math.MaxInt64 {
+			return 0, fmt.Errorf("%d is out of range for int64", t)
+		}
 		return int64(t), nil
 	case uint8:
 		return int64(t), nil
@@ -416,6 +419,9 @@ func toInt64(v driver.Value) (int64, error) {
 	case uint32:
 		return int64(t), nil
 	case uint64:
+		if t > math.MaxInt64 {
+			return 0, fmt.Errorf("%d is out of range for int64", t)
+		}
 		return int64(t), nil
 	case float64:
 		return int64(t), nil
