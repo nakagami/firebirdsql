@@ -284,7 +284,7 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 	}
 
 	if b.fc.tx.needBegin { // a failed Exec rolled the transaction back
-		if err := b.fc.tx.begin(); err != nil {
+		if err := b.fc.wp.withContextDeadline(ctx, b.fc.tx.begin); err != nil {
 			return nil, err
 		}
 	}

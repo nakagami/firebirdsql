@@ -143,6 +143,10 @@ type xSQLVAR struct {
 	// vars (SQL_TYPE_ARRAY); nil when the column is not an array or the
 	// metadata could not be resolved. See array_meta.go.
 	arrayMeta *ArrayMeta
+
+	// batchInt128 marks an INT128 parameter that a batch declares as VARCHAR.
+	// See batchMessageVars.
+	batchInt128 bool
 }
 
 func (x *xSQLVAR) ioLength() int {

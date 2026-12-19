@@ -45,6 +45,7 @@ func batchMessageVars(xsqlda []xSQLVAR) []xSQLVAR {
 	for i, x := range xsqlda {
 		switch x.sqltype {
 		case SQL_TYPE_INT128, SQL_TYPE_DEC64, SQL_TYPE_DEC128:
+			x.batchInt128 = x.sqltype == SQL_TYPE_INT128
 			x.sqltype = SQL_TYPE_VARYING
 			x.sqlscale = 0
 			x.sqlsubtype = 0
@@ -152,6 +153,20 @@ func batchText(arg driver.Value) (string, error) {
 		return s.String(), nil
 	}
 	return "", fmt.Errorf("cannot convert %T to text", arg)
+}
+
+// batchIntegralFloat returns all digits of a float without a fraction in the INT128 range.
+// The shortest text of float64(1<<60) is 1.152921504606847e+18, another integer.
+func batchIntegralFloat(arg driver.Value) (string, bool) {
+	rv := reflect.ValueOf(arg)
+	if !rv.CanFloat() {
+		return "", false
+	}
+	f := rv.Float()
+	if f != math.Trunc(f) || math.Abs(f) > 1<<127 {
+		return "", false
+	}
+	return strconv.FormatFloat(f, 'f', 0, 64), true
 }
 
 // batchTimeText returns t as text that the server can cast back to the same instant. A value
@@ -316,6 +331,11 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 			s, err := batchText(arg)
 			if err != nil {
 				return nil, err
+			}
+			if x.batchInt128 {
+				if digits, ok := batchIntegralFloat(arg); ok {
+					s = digits
+				}
 			}
 			if b, err = p.encodeString(s); err != nil {
 				return nil, err

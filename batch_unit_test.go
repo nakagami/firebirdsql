@@ -30,7 +30,10 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestBatchPBWriterLayout(t *testing.T) {
@@ -432,4 +435,37 @@ func TestBatchReleaseSkippedOnDesyncedWire(t *testing.T) {
 			t.Fatalf("%d packets written to a desynced wire", len(log.packets))
 		}
 	})
+}
+
+// A batch used again after a rollback begins a transaction: a silent server must not hold
+// Exec longer than its context.
+func TestBatchExecBeginHonoursContext(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() { _, _ = io.Copy(io.Discard, server) }() // reads requests, never answers
+
+	fc, _ := batchTestConn(nil)
+	var err error
+	if fc.wp.conn, err = newWireChannel(client); err != nil {
+		t.Fatal(err)
+	}
+	fc.tx.needBegin = true
+	b := &PreparedBatch{fc: fc, stmt: &firebirdsqlStmt{fc: fc, stmtHandle: 2}, created: true}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, driver.ErrBadConn) {
+			t.Fatalf("Exec err = %v, want the context error and driver.ErrBadConn", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exec is still waiting for the server")
+	}
 }

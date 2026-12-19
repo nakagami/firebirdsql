@@ -87,6 +87,9 @@ func TestBatchStoresLikeExec(t *testing.T) {
 	}{
 		{"INT128", "1", false},
 		{"INT128", int64(-42), false},
+		{"INT128", float64(1 << 60), false},
+		{"INT128", float32(1 << 60), false},
+		{"INT128", 1e300, true},
 		{"INT128", maxInt128, false},
 		{"INT128", "-170141183460469231731687303715884105728", false},
 		{"INT128", maxInt128 + "0", true},
@@ -475,9 +478,9 @@ func TestBatchIsNullParameter(t *testing.T) {
 // A failed batch in autocommit mode stores none of its rows, and the batch can be used again.
 func TestBatchErrorRollsBackAutocommit(t *testing.T) {
 	ctx := context.Background()
-	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_rollback_",
-		"CREATE TABLE t_rollback (id INTEGER NOT NULL PRIMARY KEY, n INT128)")
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_rollback_")
 	requireBatchSupport(t, db)
+	mustExec(t, ctx, db, "CREATE TABLE t_rollback (id INTEGER NOT NULL PRIMARY KEY, n INT128)")
 
 	for _, c := range []struct {
 		name string
