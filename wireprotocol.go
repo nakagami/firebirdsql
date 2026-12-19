@@ -224,8 +224,9 @@ func (p *wireProtocol) packBytes(b []byte) {
 	p.buf = append(p.buf, xdrBytes(b)...)
 }
 
+// packString packs s as it is. Text in the connection charset goes through encodeString first.
 func (p *wireProtocol) packString(s string) {
-	p.buf = append(p.buf, xdrBytes([]byte(p.encodeString(s)))...)
+	p.packBytes([]byte(s))
 }
 
 func (p *wireProtocol) appendBytes(bs []byte) {
@@ -1711,8 +1712,9 @@ func (p *wireProtocol) skipDeferredResponses(b []byte) ([]byte, error) {
 	return b, nil
 }
 
-func (p *wireProtocol) opPrepareStatement(stmtHandle int32, transHandle int32, query string) error {
-	p.debugPrint("opPrepareStatement():%d,%d,%v", transHandle, stmtHandle, query)
+// opPrepareStatement sends query, already converted to the connection charset by encodeString.
+func (p *wireProtocol) opPrepareStatement(stmtHandle int32, transHandle int32, query []byte) error {
+	p.debugPrint("opPrepareStatement():%d,%d", transHandle, stmtHandle)
 
 	bs := bytes.Join([][]byte{
 		[]byte{isc_info_sql_stmt_type},
@@ -1722,7 +1724,7 @@ func (p *wireProtocol) opPrepareStatement(stmtHandle int32, transHandle int32, q
 	p.packInt(transHandle)
 	p.packInt(stmtHandle)
 	p.packInt(3) // dialect = 3
-	p.packString(query)
+	p.packBytes(query)
 	p.packBytes(bs)
 	p.packInt(int32(BUFFER_LEN))
 	_, err := p.sendPackets()
@@ -2384,8 +2386,10 @@ func (p *wireProtocol) paramsToBlr(transHandle int32, params []driver.Value, pro
 		}
 		switch f := param.(type) {
 		case string:
-			f = p.encodeString(f)
-			b := str_to_bytes(f)
+			b, err := p.encodeString(f)
+			if err != nil {
+				return nil, nil, fmt.Errorf("firebirdsql: parameter %d: %w", i+1, err)
+			}
 			if len(b) < MAX_CHAR_LENGTH {
 				blr, v = _bytesToBlr(b)
 			} else {
@@ -2553,11 +2557,14 @@ func (p *wireProtocol) opCancel(kind int) error {
 	return err
 }
 
-func (p *wireProtocol) encodeString(str string) string {
-	if v, ok := encodeCharset(str, p.charset); ok {
-		return v
+// encodeString converts str to the connection charset. Call it before packing a
+// request: an error must not leave half a packet in the buffer.
+func (p *wireProtocol) encodeString(str string) ([]byte, error) {
+	b, err := encodeCharset(str, p.charset)
+	if errors.Is(err, errUnsupportedCharset) {
+		return []byte(str), nil // UTF8, NONE or no converter: send as is
 	}
-	return str
+	return b, err
 }
 
 func (p *wireProtocol) opServiceAttach() error {

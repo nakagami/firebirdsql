@@ -255,7 +255,7 @@ func TestBatchAddRefusesLongText(t *testing.T) {
 		}
 		pending := b.PendingBytes()
 		err = b.Add(int64(2), "abcd")
-		if err == nil || !strings.Contains(err.Error(), "batch parameter 2: text of 4 bytes is too long") {
+		if err == nil || !strings.Contains(err.Error(), "parameter 2: text of 4 bytes is too long") {
 			return fmt.Errorf("Add: %v", err)
 		}
 		if b.PendingBytes() != pending {
@@ -276,7 +276,7 @@ func TestBatchArgSelfPointer(t *testing.T) {
 	a = &a
 	p := &wireProtocol{}
 	_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_VARYING, sqllen: 10}}, []driver.Value{a})
-	require.ErrorContains(t, err, "batch parameter 1: cannot resolve")
+	require.ErrorContains(t, err, "parameter 1: cannot resolve")
 }
 
 // batchValuer has both methods: Exec stores the result of Value.
@@ -295,7 +295,7 @@ func TestBatchValuerError(t *testing.T) {
 	p := &wireProtocol{}
 	_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_VARYING, sqllen: 10}}, []driver.Value{batchFailingValuer{}})
 	require.ErrorIs(t, err, errBatchValuer)
-	require.ErrorContains(t, err, "batch parameter 1")
+	require.ErrorContains(t, err, "parameter 1")
 }
 
 // A time.Time in a text column must be text the server can cast back to the same instant. The
@@ -407,7 +407,7 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 			mustExec(t, ctx, conn, "DELETE FROM t_ptr")
 			err := batchInsert(ctx, conn, "INSERT INTO t_ptr ("+c.column+") VALUES (?)", c.value)
 			if c.fails {
-				require.ErrorContains(t, err, "batch parameter 1: cannot convert")
+				require.ErrorContains(t, err, "parameter 1: cannot convert")
 				return
 			}
 			require.NoError(t, err)

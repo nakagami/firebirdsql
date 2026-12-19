@@ -198,7 +198,7 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 	for i, arg := range args {
 		arg, err := batchArg(arg)
 		if err != nil {
-			return nil, fmt.Errorf("firebirdsql: batch parameter %d: %w", i+1, err)
+			return nil, fmt.Errorf("firebirdsql: parameter %d: %w", i+1, err)
 		}
 		if arg == nil {
 			nullBytes[i/8] |= 1 << (uint(i) % 8)
@@ -206,7 +206,7 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 		}
 		b, err := p.encodeBatchField(xsqlda[i], arg)
 		if err != nil {
-			return nil, fmt.Errorf("firebirdsql: batch parameter %d: %w", i+1, err)
+			return nil, fmt.Errorf("firebirdsql: parameter %d: %w", i+1, err)
 		}
 		fieldBufs[i] = b
 	}
@@ -298,7 +298,9 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 			if err != nil {
 				return nil, err
 			}
-			b = []byte(p.encodeString(s))
+			if b, err = p.encodeString(s); err != nil {
+				return nil, err
+			}
 		}
 		if len(b) > x.sqllen {
 			// like the server, drop padding but never data
@@ -415,6 +417,18 @@ func toBool(v driver.Value) (bool, error) {
 	default:
 		return false, fmt.Errorf("cannot convert %T to bool", v)
 	}
+}
+
+// encodeText converts v to the connection charset. []byte is sent as is, as in paramsToBlr.
+func (p *wireProtocol) encodeText(v driver.Value) ([]byte, error) {
+	if b, ok := v.([]byte); ok {
+		return b, nil
+	}
+	s, err := toString(v)
+	if err != nil {
+		return nil, err
+	}
+	return p.encodeString(s)
 }
 
 func toString(v driver.Value) (string, error) {
