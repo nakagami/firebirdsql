@@ -200,7 +200,7 @@ Passwords that change a user through `UserManager`, and any password in SQL text
 
 The driver advertises Firebird wire protocols 10–19. The server chooses the highest mutually supported version.
 
-- **Protocol 16+** (Firebird 4.0+): batch DML via `PrepareBatch` on the driver connection (`sql.Conn.Raw`). After `op_batch_msg`, protocol 17+ uses `op_batch_sync`; create/release still use `op_ping`. BLOB/array bind parameters are rejected. In autocommit mode, a successful `Exec` calls commit-retaining; any error, per-row or for the whole batch, rolls back.
+- **Protocol 16+** (Firebird 4.0+): batch DML via `PrepareBatch` on the driver connection (`sql.Conn.Raw`). After `op_batch_msg`, protocol 17+ uses `op_batch_sync`; create/release still use `op_ping`. BLOB/array bind parameters are rejected. In autocommit mode, a successful `Exec` calls commit-retaining; an error from the batch execution, per-row or for the whole batch, rolls back.
 - **Protocol 18** (Firebird 5.0+): scrollable cursors. Use `QueryScrollable` on the driver connection via `sql.Conn.Raw` (not `database/sql` `Rows`, which is forward-only). Orientations: `ScrollNext`, `ScrollPrior`, `ScrollFirst`, `ScrollLast`, `ScrollAbsolute`, `ScrollRelative`.
 - **Protocol 19** (Firebird 5.0.3+): inline BLOBs — small BLOB payloads arrive with fetch/sql responses and are served from a client cache on first read.
 
