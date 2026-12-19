@@ -36,6 +36,9 @@ const defaultPreparedBatchFlushSize = 128 * 1024
 var ErrBatchRowFailed = errors.New("batch row failed")
 
 // BatchOptions configures batches created with PrepareBatch.
+//
+// INT128 and DECFLOAT values are sent as text. If the server cannot convert one, the
+// whole Exec fails, also with ContinueOnError, and the error has no row number.
 type BatchOptions struct {
 	BufferBytes     int
 	ContinueOnError bool
@@ -280,6 +283,11 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return &BatchResult{}, nil
 	}
 
+	if b.fc.tx.needBegin { // a failed Exec rolled the transaction back
+		if err := b.fc.tx.begin(); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.fc.wp.opBatchExec(b.stmt.stmtHandle, b.fc.tx.transHandle); err != nil {
 		return nil, err
 	}
@@ -292,8 +300,11 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return e
 	})
 	if err != nil {
-		_ = b.fc.wp.opBatchRelease(b.stmt.stmtHandle, op_batch_rls)
-		b.created = false
+		b.releaseBeforeFree()
+		// The rows before the failed one are stored: do not let Close commit them.
+		if b.fc.tx.isAutocommit && b.fc.checkWire() == nil {
+			_ = b.fc.tx.Rollback()
+		}
 		return nil, err
 	}
 

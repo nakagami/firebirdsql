@@ -29,6 +29,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strconv"
 	"time"
@@ -69,6 +70,10 @@ const batchMaxIndirections = 32
 // to, a nil pointer to nil (NULL), and a byte slice or array (net.IP, a sha256 sum) to []byte.
 // A pointer to a struct such as *big.Int is itself the value and stays.
 func batchArg(arg driver.Value) (driver.Value, error) {
+	switch arg.(type) {
+	case nil, int64, float64, bool, []byte, string, time.Time:
+		return arg, nil
+	}
 	for range batchMaxIndirections {
 		rv := reflect.ValueOf(arg)
 		isNil := rv.Kind() == reflect.Pointer && rv.IsNil()
@@ -77,7 +82,11 @@ func batchArg(arg driver.Value) (driver.Value, error) {
 			if isNil && rv.Type().Elem().Implements(valuerType) {
 				return nil, nil
 			}
-			return v.Value()
+			resolved, err := v.Value()
+			if err != nil {
+				return nil, err
+			}
+			return driver.DefaultParameterConverter.ConvertValue(resolved)
 		}
 		if rv.Kind() != reflect.Pointer {
 			return batchBytes(rv, arg), nil
@@ -86,7 +95,7 @@ func batchArg(arg driver.Value) (driver.Value, error) {
 			return nil, nil
 		}
 		e := rv.Type().Elem()
-		if e.Kind() == reflect.Struct && e != reflect.TypeOf(time.Time{}) && !e.Implements(valuerType) {
+		if e.Kind() == reflect.Struct && e != reflect.TypeOf(time.Time{}) {
 			return arg, nil
 		}
 		arg = rv.Elem().Interface()
@@ -100,8 +109,13 @@ func batchBytes(rv reflect.Value, arg driver.Value) driver.Value {
 	if (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) || rv.Type().Elem().Kind() != reflect.Uint8 {
 		return arg
 	}
+	if rv.Kind() == reflect.Slice {
+		return rv.Bytes()
+	}
 	b := make([]byte, rv.Len())
-	reflect.Copy(reflect.ValueOf(b), rv)
+	for i := range b {
+		b[i] = byte(rv.Index(i).Uint())
+	}
 	return b
 }
 
@@ -112,6 +126,9 @@ func batchBytes(rv reflect.Value, arg driver.Value) driver.Value {
 func batchText(arg driver.Value) (string, error) {
 	if t, ok := arg.(time.Time); ok {
 		return batchTimeText(t), nil
+	}
+	if f, ok := arg.(*big.Float); ok { // its String method rounds to 10 digits
+		return f.Text('g', -1), nil
 	}
 	rv := reflect.ValueOf(arg)
 	switch rv.Kind() {
@@ -146,8 +163,10 @@ func batchTimeText(t time.Time) string {
 		t = time.Date(timeTzBaseDate.Year(), timeTzBaseDate.Month(), timeTzBaseDate.Day(),
 			t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 	}
-	if _, offset := t.Zone(); offset%60 != 0 { // the server has no seconds in an offset
-		t = t.UTC()
+	if _, offset := t.Zone(); offset != 0 {
+		if _, ok := encodableOffsetID(offset); !ok { // the server does not take this offset
+			t = t.UTC()
+		}
 	}
 	if t.Location() == time.UTC {
 		return t.Format(layout + " UTC")
@@ -340,6 +359,8 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 			return nil, err
 		}
 		return _convert_timestamp_tz(t, resolveTimezoneFor(t, p.timezone)), nil
+	case SQL_TYPE_NULL: // "? IS NULL": only the NULL flag is sent
+		return nil, nil
 	case SQL_TYPE_BLOB, SQL_TYPE_ARRAY:
 		return nil, fmt.Errorf("blob and array parameters are not supported")
 	default:

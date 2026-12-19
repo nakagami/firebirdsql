@@ -285,6 +285,20 @@ type batchValuer struct{}
 func (batchValuer) Value() (driver.Value, error) { return "value", nil }
 func (batchValuer) String() string               { return "string" }
 
+// batchValuerOf returns v, which may be a type that Exec converts further.
+type batchValuerOf struct{ v any }
+
+func (b batchValuerOf) Value() (driver.Value, error) { return b.v, nil }
+
+type batchStringer struct{}
+
+func (batchStringer) String() string { return "string" }
+
+type (
+	batchUint16 uint16
+	batchByte   uint8
+)
+
 type batchFailingValuer struct{}
 
 func (batchFailingValuer) Value() (driver.Value, error) { return nil, errBatchValuer }
@@ -324,6 +338,7 @@ func TestBatchTimeAsText(t *testing.T) {
 		{"offset", at.In(time.FixedZone("", -(3*3600 + 1800))), "2024-07-01 09:00:15.1234 -03:30"},
 		{"abbreviation with another offset", at.In(time.FixedZone("EST", 0)), "2024-07-01 12:30:15.1234 +00:00"},
 		{"offset with seconds", at.In(time.FixedZone("LMT", 3208)), "2024-07-01 12:30:15.1234 UTC"},
+		{"offset out of range", at.In(time.FixedZone("", 15*3600)), "2024-07-01 12:30:15.1234 UTC"},
 		{"time.Now", now, ""},
 	}
 	for _, c := range cases {
@@ -361,7 +376,7 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_ptr_")
 	requireBatchSupport(t, db)
 	db.SetMaxOpenConns(1)
-	mustExec(t, ctx, db, "CREATE TABLE t_ptr (s VARCHAR(80), i INTEGER, ts TIMESTAMP, n INT128)")
+	mustExec(t, ctx, db, "CREATE TABLE t_ptr (s VARCHAR(80), i INTEGER, ts TIMESTAMP, n INT128, d DECFLOAT(34), f DOUBLE PRECISION)")
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
@@ -370,6 +385,8 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 	textPtr := &text
 	var nilText *string
 	var nilBig *big.Int
+	float, _, err := big.ParseFloat("1.23456789012345678901234567890123", 10, 128, big.ToNearestEven)
+	require.NoError(t, err)
 	cases := []struct {
 		name, column string
 		value        driver.Value
@@ -396,6 +413,14 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 		{"NullTime", "ts", sql.NullTime{Time: at, Valid: true}, "2024-07-01 12:30:15.0000", false},
 		{"NullBool as text", "s", sql.NullBool{Bool: true, Valid: true}, "TRUE", false},
 		{"Valuer before Stringer", "s", batchValuer{}, "value", false},
+		{"Valuer with net.IP", "s", batchValuerOf{net.IP("ABCD")}, "ABCD", false},
+		{"Valuer with nil *big.Int", "s", batchValuerOf{nilBig}, "", false},
+		{"Valuer with nil Stringer", "s", batchValuerOf{(*batchStringer)(nil)}, "", false},
+		{"Valuer with named integer", "i", batchValuerOf{batchUint16(42)}, "42", false},
+		{"Valuer with uint32 into DOUBLE", "f", batchValuerOf{uint32(42)}, "42.00000000000000", false},
+		{"[]namedByte", "s", []batchByte("ABCD"), "ABCD", false},
+		{"[4]namedByte", "s", [4]batchByte{'A', 'B', 'C', 'D'}, "ABCD", false},
+		{"*big.Float", "d", float, "1.23456789012345678901234567890123", false},
 		{"[]int", "s", []int{1, 2}, "", true},
 		{"map", "s", map[string]int{"a": 1}, "", true},
 		{"struct", "s", struct{ A int }{1}, "", true},
@@ -414,6 +439,87 @@ func TestBatchPointersAndUnsupportedTypes(t *testing.T) {
 			var got sql.NullString
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST("+c.column+" AS VARCHAR(80)) FROM t_ptr").Scan(&got))
 			require.Equal(t, sql.NullString{String: c.want, Valid: c.want != ""}, got)
+		})
+	}
+}
+
+// "? IS NULL" describes a parameter of type SQL_NULL: only its NULL flag is sent.
+func TestBatchIsNullParameter(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_is_null_", "CREATE TABLE t_is_null (v INTEGER)")
+	requireBatchSupport(t, db)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	mustExec(t, ctx, conn, "INSERT INTO t_is_null VALUES (0)")
+
+	require.NoError(t, conn.Raw(func(dc any) error {
+		b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "UPDATE t_is_null SET v = v + 1 WHERE ? IS NULL", BatchOptions{})
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		for _, arg := range []driver.Value{"x", int64(1), nil} {
+			if err := b.Add(arg); err != nil {
+				return err
+			}
+		}
+		_, err = b.Exec(ctx)
+		return err
+	}))
+	var v int
+	require.NoError(t, conn.QueryRowContext(ctx, "SELECT v FROM t_is_null").Scan(&v))
+	require.Equal(t, 1, v, "only the NULL row updates")
+}
+
+// A failed batch in autocommit mode stores none of its rows, and the batch can be used again.
+func TestBatchErrorRollsBackAutocommit(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := createTestDatabaseWithDDL(t, "test_batch_rollback_",
+		"CREATE TABLE t_rollback (id INTEGER NOT NULL PRIMARY KEY, n INT128)")
+	requireBatchSupport(t, db)
+
+	for _, c := range []struct {
+		name string
+		bad  []driver.Value
+	}{
+		{"value the server cannot convert", []driver.Value{int64(2), "not_an_int128"}},
+		{"row error", []driver.Value{int64(1), "2"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mustExec(t, ctx, db, "DELETE FROM t_rollback")
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			var batchErr error
+			require.NoError(t, conn.Raw(func(dc any) error {
+				b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "INSERT INTO t_rollback VALUES (?, ?)", BatchOptions{})
+				if err != nil {
+					return err
+				}
+				defer b.Close()
+				for _, row := range [][]driver.Value{{int64(1), "1"}, c.bad, {int64(3), "3"}} {
+					if err := b.Add(row...); err != nil {
+						return err
+					}
+				}
+				_, batchErr = b.Exec(ctx)
+
+				if err := b.Add(int64(4), "4"); err != nil {
+					return err
+				}
+				if _, err := b.Exec(ctx); err != nil {
+					return fmt.Errorf("second Exec: %w", err)
+				}
+				return nil
+			}))
+			require.Error(t, batchErr)
+
+			var n, id int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), MIN(id) FROM t_rollback").Scan(&n, &id))
+			require.Equal(t, 1, n)
+			require.Equal(t, 4, id)
 		})
 	}
 }
