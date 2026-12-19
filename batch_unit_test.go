@@ -30,7 +30,13 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestBatchPBWriterLayout(t *testing.T) {
@@ -432,4 +438,100 @@ func TestBatchReleaseSkippedOnDesyncedWire(t *testing.T) {
 			t.Fatalf("%d packets written to a desynced wire", len(log.packets))
 		}
 	})
+}
+
+// A batch used again after a rollback begins a transaction: a silent server must not hold
+// Exec longer than its context.
+func TestBatchExecBeginHonoursContext(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() { _, _ = io.Copy(io.Discard, server) }() // reads requests, never answers
+
+	fc, _ := batchTestConn(nil)
+	var err error
+	if fc.wp.conn, err = newWireChannel(client); err != nil {
+		t.Fatal(err)
+	}
+	fc.tx.needBegin = true
+	b := &PreparedBatch{fc: fc, stmt: &firebirdsqlStmt{fc: fc, stmtHandle: 2}, created: true}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, driver.ErrBadConn) {
+			t.Fatalf("Exec err = %v, want the context error and driver.ErrBadConn", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exec is still waiting for the server")
+	}
+}
+
+// The server refuses the whole batch: the transaction is rolled back, and Close must not
+// commit the ended transaction. If the rollback is refused too, the connection is dropped.
+func TestBatchRefusedExecRollsBack(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback refused %v", refused), func(t *testing.T) {
+			var f acceptFrame
+			f.opResponseFrame(0, nil, isc_arg_gds, ISCCancelled) // op_batch_exec
+			f.opResponseFrame(0, nil)                            // op_batch_rls
+			f.opResponseFrame(0, nil)                            // its op_ping
+			if refused {
+				f.opResponseFrame(0, nil, isc_arg_gds, ISCCancelled)
+			} else {
+				f.opResponseFrame(0, nil) // op_rollback
+			}
+			f.opResponseFrame(0, nil) // op_free_statement
+			fc, log := batchTestConn(f.bytes())
+			b := &PreparedBatch{fc: fc, stmt: &firebirdsqlStmt{fc: fc, stmtHandle: 2}, created: true}
+
+			if _, err := b.Exec(context.Background()); err == nil {
+				t.Fatal("Exec err = nil")
+			}
+			if fc.IsValid() == refused {
+				t.Fatalf("IsValid() = %v", fc.IsValid())
+			}
+			if refused {
+				n := len(log.packets)
+				if err := b.Add(); err != nil { // only queues the row
+					t.Fatalf("Add err = %v", err)
+				}
+				if _, err := b.Exec(context.Background()); !errors.Is(err, driver.ErrBadConn) {
+					t.Fatalf("second Exec err = %v, want driver.ErrBadConn", err)
+				}
+				if len(log.packets) != n {
+					t.Fatal("the second Exec wrote to a connection that must not be used")
+				}
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("Close err = %v", err)
+			}
+			fc.wp.conn.writer.Flush()
+			if !log.sent(op_rollback) {
+				t.Fatal("no op_rollback sent")
+			}
+			if log.sent(op_commit_retaining) {
+				t.Fatal("op_commit_retaining sent for an ended transaction")
+			}
+		})
+	}
+}
+
+// A uint64 above the int64 range used to be stored as a negative number.
+func TestEncodeBatchRowRefusesLargeUnsigned(t *testing.T) {
+	type named uint64
+	big := uint64(math.MaxUint64)
+	p := &wireProtocol{}
+	for _, arg := range []driver.Value{big, &big, named(big)} {
+		_, err := p.encodeBatchRow([]xSQLVAR{{sqltype: SQL_TYPE_INT64, sqllen: 8}}, []driver.Value{arg})
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("%T: err = %v, want out of range", arg, err)
+		}
+	}
 }

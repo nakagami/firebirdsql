@@ -69,7 +69,7 @@ func (stmt *firebirdsqlStmt) freeStatement(mode int32) error {
 		// (reached automatically by database/sql's awaitDone on a mid-fetch ctx deadline).
 		_, _, _, err = stmt.fc.wp.opResponseTimeout(abandonReadTimeout)
 	}
-	if stmt.fc.tx.isAutocommit {
+	if stmt.fc.tx.isAutocommit && !stmt.fc.tx.needBegin { // nothing to commit after a rollback
 		stmt.fc.tx.commitRetaining(nil) // teardown: fixed bound
 	}
 	return err

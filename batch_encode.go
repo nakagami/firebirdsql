@@ -27,13 +27,180 @@ import (
 	"bytes"
 	"database/sql/driver"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strconv"
 	"time"
 )
+
+// batchTextLength is the declared length of the parameters that travel as text.
+const batchTextLength = 128
+
+// batchMessageVars returns the parameters as the batch message declares them. INT128 and
+// DECFLOAT are declared as VARCHAR: the server converts the text, as it does for Exec.
+func batchMessageVars(xsqlda []xSQLVAR) []xSQLVAR {
+	vars := make([]xSQLVAR, len(xsqlda))
+	for i, x := range xsqlda {
+		switch x.sqltype {
+		case SQL_TYPE_INT128, SQL_TYPE_DEC64, SQL_TYPE_DEC128:
+			x.batchInt128 = x.sqltype == SQL_TYPE_INT128
+			x.sqltype = SQL_TYPE_VARYING
+			x.sqlscale = 0
+			x.sqlsubtype = 0
+			x.sqllen = batchTextLength
+		}
+		vars[i] = x
+	}
+	return vars
+}
+
+// batchTextPad returns the byte that pads a CHAR value: zero for OCTETS, else a space.
+func (x *xSQLVAR) batchTextPad() byte {
+	if x.sqlsubtype == 1 { // OCTETS
+		return 0
+	}
+	return ' '
+}
+
+// batchMaxIndirections bounds batchArg: a pointer that points to itself never ends.
+const batchMaxIndirections = 32
+
+// batchArg resolves arg as Exec does: a driver.Valuer to its value, a pointer to what it points
+// to, a nil pointer to nil (NULL), and a byte slice or array (net.IP, a sha256 sum) to []byte.
+// A pointer to a struct such as *big.Int is itself the value and stays.
+func batchArg(arg driver.Value) (driver.Value, error) {
+	switch arg.(type) {
+	case nil, int64, float64, bool, []byte, string, time.Time:
+		return arg, nil
+	}
+	for range batchMaxIndirections {
+		rv := reflect.ValueOf(arg)
+		isNil := rv.Kind() == reflect.Pointer && rv.IsNil()
+		if v, ok := arg.(driver.Valuer); ok {
+			// calling a value receiver through a nil pointer would panic
+			if isNil && rv.Type().Elem().Implements(valuerType) {
+				return nil, nil
+			}
+			resolved, err := v.Value()
+			if err != nil {
+				return nil, err
+			}
+			return driver.DefaultParameterConverter.ConvertValue(resolved)
+		}
+		switch rv.Kind() {
+		case reflect.Pointer:
+		case reflect.Bool, reflect.String, reflect.Float32, reflect.Float64,
+			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			if rv.CanUint() && rv.Uint() > math.MaxInt64 {
+				return rv.Uint(), nil // Exec refuses it, but INT128 can hold it
+			}
+			return driver.DefaultParameterConverter.ConvertValue(arg)
+		default:
+			return batchBytes(rv, arg), nil
+		}
+		if isNil {
+			return nil, nil
+		}
+		e := rv.Type().Elem()
+		if e.Kind() == reflect.Struct && e != reflect.TypeOf(time.Time{}) {
+			return arg, nil
+		}
+		arg = rv.Elem().Interface()
+	}
+	return nil, fmt.Errorf("cannot resolve %T: more than %d pointers", arg, batchMaxIndirections)
+}
+
+// batchBytes returns a byte slice or array as []byte, as CheckNamedValue does, and any other
+// value as it is.
+func batchBytes(rv reflect.Value, arg driver.Value) driver.Value {
+	if (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) || rv.Type().Elem().Kind() != reflect.Uint8 {
+		return arg
+	}
+	if rv.Kind() == reflect.Slice {
+		return rv.Bytes()
+	}
+	b := make([]byte, rv.Len())
+	for i := range b {
+		b[i] = byte(rv.Index(i).Uint())
+	}
+	return b
+}
+
+// batchText returns the text of arg. A basic kind is its value, as the standard converter in
+// Exec takes it, even with a String method (time.Duration is a number). A String method gives
+// the text of other types (*big.Int). A type without a text form (a slice, a struct) is an
+// error: toString would store its Go representation.
+func batchText(arg driver.Value) (string, error) {
+	if t, ok := arg.(time.Time); ok {
+		return batchTimeText(t), nil
+	}
+	if f, ok := arg.(*big.Float); ok { // its String method rounds to 10 digits
+		return f.Text('g', -1), nil
+	}
+	rv := reflect.ValueOf(arg)
+	switch rv.Kind() {
+	case reflect.Bool: // as the server writes it
+		if rv.Bool() {
+			return "TRUE", nil
+		}
+		return "FALSE", nil
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float64:
+		return fmt.Sprint(rv.Float()), nil
+	}
+	if s, ok := arg.(fmt.Stringer); ok {
+		return s.String(), nil
+	}
+	return "", fmt.Errorf("cannot convert %T to text", arg)
+}
+
+// batchIntegralFloat returns all digits of a float without a fraction in the INT128 range.
+// The shortest text of float64(1<<60) is 1.152921504606847e+18, another integer.
+func batchIntegralFloat(arg driver.Value) (string, bool) {
+	if f, ok := arg.(*big.Float); ok {
+		if !f.IsInt() || f.MantExp(nil) > 128 {
+			return "", false
+		}
+		return f.Text('f', 0), true
+	}
+	rv := reflect.ValueOf(arg)
+	if !rv.CanFloat() {
+		return "", false
+	}
+	f := rv.Float()
+	if f != math.Trunc(f) || math.Abs(f) > 1<<127 {
+		return "", false
+	}
+	return strconv.FormatFloat(f, 'f', 0, 64), true
+}
+
+// batchTimeText returns t as text that the server can cast back to the same instant. A value
+// without a date (time.Parse gives year 0) is a time of day.
+func batchTimeText(t time.Time) string {
+	layout := "2006-01-02 15:04:05.0000"
+	if t.Year() == 0 {
+		layout = "15:04:05.0000"
+		t = time.Date(timeTzBaseDate.Year(), timeTzBaseDate.Month(), timeTzBaseDate.Day(),
+			t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	}
+	if _, offset := t.Zone(); offset != 0 {
+		if _, ok := encodableOffsetID(offset); !ok { // the server does not take this offset
+			t = t.UTC()
+		}
+	}
+	if t.Location() == time.UTC {
+		return t.Format(layout + " UTC")
+	}
+	return t.Format(layout + " -07:00")
+}
 
 func calculateBatchMessageLength(xsqlda []xSQLVAR) int {
 	length := 0
@@ -76,6 +243,10 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 	nullBytes := make([]byte, n)
 	fieldBufs := make([][]byte, len(args))
 	for i, arg := range args {
+		arg, err := batchArg(arg)
+		if err != nil {
+			return nil, fmt.Errorf("firebirdsql: parameter %d: %w", i+1, err)
+		}
 		if arg == nil {
 			nullBytes[i/8] |= 1 << (uint(i) % 8)
 			continue
@@ -107,12 +278,9 @@ func (p *wireProtocol) encodeBatchRow(xsqlda []xSQLVAR, args []driver.Value) ([]
 			}
 		case SQL_TYPE_TEXT:
 			need := x.sqllen
-			if len(fb) > need {
-				fb = fb[:need]
-			}
 			out.Write(fb)
 			if len(fb) < need {
-				out.Write(bytes.Repeat([]byte{0x20}, need-len(fb)))
+				out.Write(bytes.Repeat([]byte{x.batchTextPad()}, need-len(fb)))
 			}
 			pad := (4 - need) & 3
 			if pad > 0 {
@@ -171,11 +339,26 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 		}
 		return []byte{0}, nil
 	case SQL_TYPE_TEXT, SQL_TYPE_VARYING:
-		b, err := p.encodeText(arg)
-		if err != nil {
-			return nil, err
+		b, ok := arg.([]byte) // bytes are sent as they are
+		if !ok {
+			s, err := batchText(arg)
+			if err != nil {
+				return nil, err
+			}
+			if x.batchInt128 {
+				if digits, ok := batchIntegralFloat(arg); ok {
+					s = digits
+				}
+			}
+			if b, err = p.encodeString(s); err != nil {
+				return nil, err
+			}
 		}
-		if x.sqllen > 0 && len(b) > x.sqllen {
+		if len(b) > x.sqllen {
+			// like the server, drop padding but never data
+			if len(bytes.TrimRight(b[x.sqllen:], string(x.batchTextPad()))) > 0 {
+				return nil, fmt.Errorf("text of %d bytes is too long, the limit is %d", len(b), x.sqllen)
+			}
 			b = b[:x.sqllen]
 		}
 		return b, nil
@@ -197,10 +380,24 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 			return nil, err
 		}
 		return _convert_timestamp(t), nil
+	case SQL_TYPE_TIME_TZ:
+		t, err := toTime(arg)
+		if err != nil {
+			return nil, err
+		}
+		return _convert_time_tz(t, resolveTimezoneFor(t, p.timezone)), nil
+	case SQL_TYPE_TIMESTAMP_TZ:
+		t, err := toTime(arg)
+		if err != nil {
+			return nil, err
+		}
+		return _convert_timestamp_tz(t, resolveTimezoneFor(t, p.timezone)), nil
+	case SQL_TYPE_NULL: // "? IS NULL": only the NULL flag is sent
+		return nil, nil
 	case SQL_TYPE_BLOB, SQL_TYPE_ARRAY:
-		return nil, errors.New("batch does not support blob/array parameters")
+		return nil, fmt.Errorf("blob and array parameters are not supported")
 	default:
-		return p.encodeText(arg)
+		return nil, fmt.Errorf("type %d is not supported", x.sqltype)
 	}
 }
 
@@ -217,6 +414,9 @@ func toInt64(v driver.Value) (int64, error) {
 	case int64:
 		return t, nil
 	case uint:
+		if uint64(t) > math.MaxInt64 {
+			return 0, fmt.Errorf("%d is out of range for int64", t)
+		}
 		return int64(t), nil
 	case uint8:
 		return int64(t), nil
@@ -225,6 +425,9 @@ func toInt64(v driver.Value) (int64, error) {
 	case uint32:
 		return int64(t), nil
 	case uint64:
+		if t > math.MaxInt64 {
+			return 0, fmt.Errorf("%d is out of range for int64", t)
+		}
 		return int64(t), nil
 	case float64:
 		return int64(t), nil
