@@ -396,7 +396,14 @@ func TestBatchRefusedReleaseKeepsWire(t *testing.T) {
 		if fc.IsValid() {
 			t.Fatal("IsValid() = true after a reply cut short")
 		}
+		n := len(log.packets)
+		if err := b.Close(); !errors.Is(err, driver.ErrBadConn) {
+			t.Fatalf("Close err = %v, want driver.ErrBadConn", err)
+		}
 		fc.wp.conn.writer.Flush()
+		if len(log.packets) != n {
+			t.Fatal("Close wrote to a desynced wire")
+		}
 		if log.sent(op_commit_retaining) {
 			t.Fatal("op_commit_retaining sent into a desynced wire")
 		}
@@ -509,10 +516,19 @@ func TestBatchRefusedExecRollsBack(t *testing.T) {
 					t.Fatal("the second Exec wrote to a connection that must not be used")
 				}
 			}
-			if err := b.Close(); err != nil {
+			n := len(log.packets)
+			err := b.Close()
+			fc.wp.conn.writer.Flush()
+			if refused {
+				if !errors.Is(err, driver.ErrBadConn) {
+					t.Fatalf("Close err = %v, want driver.ErrBadConn", err)
+				}
+				if len(log.packets) != n {
+					t.Fatal("Close wrote to a connection that must not be used")
+				}
+			} else if err != nil {
 				t.Fatalf("Close err = %v", err)
 			}
-			fc.wp.conn.writer.Flush()
 			if !log.sent(op_rollback) {
 				t.Fatal("no op_rollback sent")
 			}
@@ -533,5 +549,59 @@ func TestEncodeBatchRowRefusesLargeUnsigned(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "out of range") {
 			t.Fatalf("%T: err = %v, want out of range", arg, err)
 		}
+	}
+}
+
+// The reply to op_free_statement is cut short: no commit may follow it.
+func TestFreeStatementReplyCutShort(t *testing.T) {
+	fc, log := batchTestConn(nil)
+	stmt := &firebirdsqlStmt{fc: fc, stmtHandle: 2}
+	if err := stmt.Close(); err == nil {
+		t.Fatal("Close err = nil")
+	}
+	fc.wp.conn.writer.Flush()
+	if !log.sent(op_free_statement) {
+		t.Fatal("no op_free_statement sent")
+	}
+	if log.sent(op_commit_retaining) {
+		t.Fatal("op_commit_retaining sent into a desynced wire")
+	}
+}
+
+func TestCloseCursorWritesNothing(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		for _, stmtType := range []int32{isc_info_sql_stmt_select, isc_info_sql_stmt_insert} {
+			t.Run(fmt.Sprintf("desynced/lazy %v/type %d", lazy, stmtType), func(t *testing.T) {
+				fc, log := batchTestConn(nil)
+				if lazy {
+					fc.wp.acceptType = ptype_lazy_send
+				}
+				fc.wp.desynced = true
+				stmt := &firebirdsqlStmt{fc: fc, stmtHandle: 2, stmtType: stmtType}
+				if err := stmt.closeCursor(); !errors.Is(err, driver.ErrBadConn) {
+					t.Fatalf("closeCursor err = %v, want driver.ErrBadConn", err)
+				}
+				fc.wp.conn.writer.Flush()
+				if len(log.packets) != 0 {
+					t.Fatalf("%d packets written to a desynced wire", len(log.packets))
+				}
+			})
+		}
+	}
+	// lazy: the cursor close waits for the next request, and an ended transaction has nothing to commit
+	for _, stmtType := range []int32{isc_info_sql_stmt_select, isc_info_sql_stmt_insert} {
+		t.Run(fmt.Sprintf("transaction ended/type %d", stmtType), func(t *testing.T) {
+			fc, log := batchTestConn(nil)
+			fc.wp.acceptType = ptype_lazy_send
+			fc.tx.needBegin = true
+			stmt := &firebirdsqlStmt{fc: fc, stmtHandle: 2, stmtType: stmtType}
+			if err := stmt.closeCursor(); err != nil {
+				t.Fatalf("closeCursor err = %v", err)
+			}
+			fc.wp.conn.writer.Flush()
+			if len(log.packets) != 0 {
+				t.Fatalf("%d packets written, want none", len(log.packets))
+			}
+		})
 	}
 }

@@ -48,12 +48,16 @@ func (stmt *firebirdsqlStmt) freeStatement(mode int32) error {
 		stmt.activeBatch.releaseBeforeFree()
 		stmt.activeBatch = nil
 	}
+	// Nothing is written to a desynced wire: the statement goes with the connection.
+	if err := stmt.fc.checkWire(); err != nil {
+		return err
+	}
 	lazy := (stmt.fc.wp.acceptType & ptype_MASK) == ptype_lazy_send
 	if lazy && mode == DSQL_close {
 		// a cursor close rides with the next request (fbclient, Jaybird);
 		// a drop is sent now, so the statement's metadata locks go at once
 		stmt.fc.wp.deferFreeStatement(stmt.stmtHandle, mode)
-		if stmt.fc.tx.isAutocommit {
+		if stmt.fc.tx.isAutocommit && !stmt.fc.tx.needBegin {
 			stmt.fc.tx.commitRetaining(nil) // teardown: fixed bound
 		}
 		return nil
@@ -69,7 +73,8 @@ func (stmt *firebirdsqlStmt) freeStatement(mode int32) error {
 		// (reached automatically by database/sql's awaitDone on a mid-fetch ctx deadline).
 		_, _, _, err = stmt.fc.wp.opResponseTimeout(abandonReadTimeout)
 	}
-	if stmt.fc.tx.isAutocommit && !stmt.fc.tx.needBegin { // nothing to commit after a rollback
+	// Nothing to commit after a rollback, and the read above may have desynced the wire.
+	if stmt.fc.tx.isAutocommit && !stmt.fc.tx.needBegin && stmt.fc.checkWire() == nil {
 		stmt.fc.tx.commitRetaining(nil) // teardown: fixed bound
 	}
 	return err
@@ -87,12 +92,15 @@ func (stmt *firebirdsqlStmt) closeCursor() error {
 	if stmt.stmtHandle == -1 {
 		return nil
 	}
+	if err := stmt.fc.checkWire(); err != nil {
+		return err
+	}
 	if stmt.stmtType != isc_info_sql_stmt_select &&
 		stmt.stmtType != isc_info_sql_stmt_select_for_upd {
 		// No cursor to close, but the statement has run (INSERT ... RETURNING,
 		// EXECUTE PROCEDURE): in autocommit mode its work still has to be
 		// committed here, as freeStatement does for the other paths.
-		if stmt.fc.tx.isAutocommit {
+		if stmt.fc.tx.isAutocommit && !stmt.fc.tx.needBegin {
 			return stmt.fc.tx.commitRetaining(nil) // teardown: fixed bound
 		}
 		return nil

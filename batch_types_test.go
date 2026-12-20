@@ -491,9 +491,12 @@ func TestBatchErrorRollsBackAutocommit(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		bad  []driver.Value
+		opts BatchOptions
 	}{
-		{"value the server cannot convert", []driver.Value{int64(2), "not_an_int128"}},
-		{"row error", []driver.Value{int64(1), "2"}},
+		{"value the server cannot convert", []driver.Value{int64(2), "not_an_int128"}, BatchOptions{}},
+		{"value the server cannot convert, ContinueOnError", []driver.Value{int64(2), "not_an_int128"},
+			BatchOptions{ContinueOnError: true}},
+		{"row error", []driver.Value{int64(1), "2"}, BatchOptions{}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mustExec(t, ctx, db, "DELETE FROM t_rollback")
@@ -503,7 +506,7 @@ func TestBatchErrorRollsBackAutocommit(t *testing.T) {
 
 			var batchErr error
 			require.NoError(t, conn.Raw(func(dc any) error {
-				b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "INSERT INTO t_rollback VALUES (?, ?)", BatchOptions{})
+				b, err := dc.(*firebirdsqlConn).PrepareBatch(ctx, "INSERT INTO t_rollback VALUES (?, ?)", c.opts)
 				if err != nil {
 					return err
 				}
