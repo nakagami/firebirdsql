@@ -399,23 +399,18 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 	}
 }
 
-// encodeArrayText converts e to the connection charset ([]byte is sent as is) and checks
-// that it fits into an element of typeName(length).
+// encodeArrayText is encodeText for an array element: the result must fit into typeName(length).
 func (p *wireProtocol) encodeArrayText(e any, typeName string, length int) ([]byte, error) {
-	text := e // for the error
-	enc, ok := e.([]byte)
-	if !ok {
-		s, err := toString(e)
+	enc, err := p.encodeText(e)
+	if err != nil {
+		return nil, err
+	}
+	if len(enc) > length {
+		s, err := toString(e) // %q of a number would print a rune
 		if err != nil {
 			return nil, err
 		}
-		if enc, err = p.encodeString(s); err != nil {
-			return nil, err
-		}
-		text = s
-	}
-	if len(enc) > length {
-		return nil, fmt.Errorf("value %q too long for %s(%d) array element", text, typeName, length)
+		return nil, fmt.Errorf("value %q too long for %s(%d) array element", s, typeName, length)
 	}
 	return enc, nil
 }

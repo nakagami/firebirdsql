@@ -172,19 +172,29 @@ func TestEncodeSliceTooLongElement(t *testing.T) {
 }
 
 func TestEncodeSliceTooLongElementMessage(t *testing.T) {
-	p := &wireProtocol{charset: "UTF8"}
 	for _, c := range []struct {
-		elem any
-		want string
+		charset string
+		elem    any
+		text    string
 	}{
-		{"toolong", `value "toolong" too long`},
-		{[]byte("toolong"), `value "toolong" too long`},
-		{int64(100000), `value "100000" too long`},
-		{1234.5, `value "1234.5" too long`},
+		{"UTF8", "toolong", "toolong"},
+		{"UTF8", []byte("toolong"), "toolong"},
+		{"UTF8", int64(100000), "100000"},
+		{"UTF8", 1234.5, "1234.5"},
+		{"WIN1251", "привет", "привет"}, // the message keeps UTF-8, not the encoded bytes
 	} {
-		for _, typeID := range []int{SQL_TYPE_TEXT, SQL_TYPE_VARYING} {
-			_, err := p.encodeArrayElement(&ArrayMeta{TypeID: typeID, Length: 4}, c.elem)
-			require.ErrorContains(t, err, c.want)
+		p := &wireProtocol{charset: c.charset}
+		for _, x := range []struct {
+			typeID   int
+			typeName string
+			length   uint32
+		}{
+			{SQL_TYPE_TEXT, "CHAR", 4},
+			{SQL_TYPE_VARYING, "VARCHAR", 5},
+		} {
+			_, err := p.encodeArrayElement(&ArrayMeta{TypeID: x.typeID, Length: x.length}, c.elem)
+			want := fmt.Sprintf("value %q too long for %s(%d) array element", c.text, x.typeName, x.length)
+			require.EqualError(t, err, want, "%s %v", c.charset, c.elem)
 		}
 	}
 }
