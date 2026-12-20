@@ -605,3 +605,66 @@ func TestCloseCursorWritesNothing(t *testing.T) {
 		})
 	}
 }
+
+// Every built-in number type is encoded as the int64 or float64 of the same value.
+func TestEncodeBatchRowBuiltinNumbers(t *testing.T) {
+	p := &wireProtocol{}
+	encode := func(x xSQLVAR, arg driver.Value) []byte {
+		t.Helper()
+		row, err := p.encodeBatchRow(batchMessageVars([]xSQLVAR{x}), []driver.Value{arg})
+		if err != nil {
+			t.Fatalf("type %d, %T: %v", x.sqltype, arg, err)
+		}
+		return row
+	}
+	number := []xSQLVAR{
+		{sqltype: SQL_TYPE_LONG, sqllen: 4}, {sqltype: SQL_TYPE_INT64, sqllen: 8},
+		{sqltype: SQL_TYPE_DOUBLE, sqllen: 8}, {sqltype: SQL_TYPE_VARYING, sqllen: 30},
+		{sqltype: SQL_TYPE_INT128, sqllen: 16},
+	}
+	for _, x := range append(number, xSQLVAR{sqltype: SQL_TYPE_BOOLEAN, sqllen: 1}) {
+		want := encode(x, int64(7))
+		for _, arg := range []driver.Value{int(7), int8(7), int16(7), int32(7),
+			uint(7), uint8(7), uint16(7), uint32(7), uint64(7)} {
+			if got := encode(x, arg); !bytes.Equal(got, want) {
+				t.Errorf("type %d, %T: got %v, want %v", x.sqltype, arg, got, want)
+			}
+		}
+	}
+	for _, x := range number {
+		for _, f := range []float32{0.1, 7, 1 << 60} {
+			if x.sqltype == SQL_TYPE_LONG && f > math.MaxInt32 {
+				continue
+			}
+			if got, want := encode(x, f), encode(x, float64(f)); !bytes.Equal(got, want) {
+				t.Errorf("type %d, float32(%v): got %v, want %v", x.sqltype, f, got, want)
+			}
+		}
+	}
+}
+
+func BenchmarkEncodeBatchRow(b *testing.B) {
+	varchar := xSQLVAR{sqltype: SQL_TYPE_VARYING, sqllen: 64}
+	integer := xSQLVAR{sqltype: SQL_TYPE_LONG, sqllen: 4}
+	for _, c := range []struct {
+		name string
+		vars []xSQLVAR
+		args []driver.Value
+	}{
+		{"int64,string", []xSQLVAR{{sqltype: SQL_TYPE_INT64, sqllen: 8}, varchar}, []driver.Value{int64(1000), "hello"}},
+		{"int,string", []xSQLVAR{integer, varchar}, []driver.Value{1000, "hello"}},
+		{"int32,float32,string", []xSQLVAR{integer, {sqltype: SQL_TYPE_FLOAT, sqllen: 4}, varchar},
+			[]driver.Value{int32(1000), float32(1.5), "hello"}},
+		{"int64,float64 as text", []xSQLVAR{varchar, varchar}, []driver.Value{int64(1000), 1.5}},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			p := &wireProtocol{charset: "UTF8"}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := p.encodeBatchRow(c.vars, c.args); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

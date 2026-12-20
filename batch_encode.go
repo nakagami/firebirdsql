@@ -72,8 +72,9 @@ const batchMaxIndirections = 32
 // A pointer to a struct such as *big.Int is itself the value and stays.
 func batchArg(arg driver.Value) (driver.Value, error) {
 	switch arg.(type) {
-	case nil, int64, float64, bool, []byte, string, time.Time:
-		return arg, nil
+	case nil, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
+		float32, float64, bool, []byte, string, time.Time:
+		return arg, nil // as it is: a conversion would allocate
 	}
 	for range batchMaxIndirections {
 		rv := reflect.ValueOf(arg)
@@ -129,35 +130,49 @@ func batchBytes(rv reflect.Value, arg driver.Value) driver.Value {
 	return b
 }
 
-// batchText returns the text of arg. A basic kind is its value, as the standard converter in
-// Exec takes it, even with a String method (time.Duration is a number). A String method gives
-// the text of other types (*big.Int). A type without a text form (a slice, a struct) is an
-// error: toString would store its Go representation.
+// batchText returns the text of a value from batchArg, where a basic kind has its built-in
+// type: time.Duration is a number, as in Exec. A String method gives the text of other types
+// (*big.Int). A type without a text form (a slice, a struct) is an error: toString would store
+// its Go representation.
 func batchText(arg driver.Value) (string, error) {
-	if t, ok := arg.(time.Time); ok {
-		return batchTimeText(t), nil
-	}
-	if f, ok := arg.(*big.Float); ok { // its String method rounds to 10 digits
-		return f.Text('g', -1), nil
-	}
-	rv := reflect.ValueOf(arg)
-	switch rv.Kind() {
-	case reflect.Bool: // as the server writes it
-		if rv.Bool() {
+	switch v := arg.(type) {
+	case string:
+		return v, nil
+	case int:
+		return strconv.FormatInt(int64(v), 10), nil
+	case int8:
+		return strconv.FormatInt(int64(v), 10), nil
+	case int16:
+		return strconv.FormatInt(int64(v), 10), nil
+	case int32:
+		return strconv.FormatInt(int64(v), 10), nil
+	case int64:
+		return strconv.FormatInt(v, 10), nil
+	case uint:
+		return strconv.FormatUint(uint64(v), 10), nil
+	case uint8:
+		return strconv.FormatUint(uint64(v), 10), nil
+	case uint16:
+		return strconv.FormatUint(uint64(v), 10), nil
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10), nil
+	case uint64:
+		return strconv.FormatUint(v, 10), nil
+	case float32: // widened, as in Exec
+		return strconv.FormatFloat(float64(v), 'g', -1, 64), nil
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64), nil
+	case bool: // as the server writes it
+		if v {
 			return "TRUE", nil
 		}
 		return "FALSE", nil
-	case reflect.String:
-		return rv.String(), nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(rv.Int(), 10), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return strconv.FormatUint(rv.Uint(), 10), nil
-	case reflect.Float64:
-		return fmt.Sprint(rv.Float()), nil
-	}
-	if s, ok := arg.(fmt.Stringer); ok {
-		return s.String(), nil
+	case time.Time:
+		return batchTimeText(v), nil
+	case *big.Float: // its String method rounds to 10 digits
+		return v.Text('g', -1), nil
+	case fmt.Stringer:
+		return v.String(), nil
 	}
 	return "", fmt.Errorf("cannot convert %T to text", arg)
 }
@@ -165,17 +180,20 @@ func batchText(arg driver.Value) (string, error) {
 // batchIntegralFloat returns all digits of a float without a fraction in the INT128 range.
 // The shortest text of float64(1<<60) is 1.152921504606847e+18, another integer.
 func batchIntegralFloat(arg driver.Value) (string, bool) {
-	if f, ok := arg.(*big.Float); ok {
-		if !f.IsInt() || f.MantExp(nil) > 128 {
+	var f float64
+	switch v := arg.(type) {
+	case float64:
+		f = v
+	case float32:
+		f = float64(v)
+	case *big.Float:
+		if !v.IsInt() || v.MantExp(nil) > 128 {
 			return "", false
 		}
-		return f.Text('f', 0), true
-	}
-	rv := reflect.ValueOf(arg)
-	if !rv.CanFloat() {
+		return v.Text('f', 0), true
+	default:
 		return "", false
 	}
-	f := rv.Float()
 	if f != math.Trunc(f) || math.Abs(f) > 1<<127 {
 		return "", false
 	}
@@ -341,13 +359,14 @@ func (p *wireProtocol) encodeBatchField(x xSQLVAR, arg driver.Value) ([]byte, er
 	case SQL_TYPE_TEXT, SQL_TYPE_VARYING:
 		b, ok := arg.([]byte) // bytes are sent as they are
 		if !ok {
-			s, err := batchText(arg)
-			if err != nil {
-				return nil, err
-			}
+			var s string
+			var err error
 			if x.batchInt128 {
-				if digits, ok := batchIntegralFloat(arg); ok {
-					s = digits
+				s, ok = batchIntegralFloat(arg)
+			}
+			if !ok {
+				if s, err = batchText(arg); err != nil {
+					return nil, err
 				}
 			}
 			if b, err = p.encodeString(s); err != nil {
@@ -453,12 +472,9 @@ func toFloat64(v driver.Value) (float64, error) {
 		return float64(t), nil
 	case float64:
 		return t, nil
-	case int:
-		return float64(t), nil
-	case int32:
-		return float64(t), nil
-	case int64:
-		return float64(t), nil
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		n, err := toInt64(v)
+		return float64(n), err
 	case string:
 		return strconv.ParseFloat(t, 64)
 	default:
@@ -470,10 +486,9 @@ func toBool(v driver.Value) (bool, error) {
 	switch t := v.(type) {
 	case bool:
 		return t, nil
-	case int:
-		return t != 0, nil
-	case int64:
-		return t != 0, nil
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		n, err := toInt64(v)
+		return n != 0, err
 	default:
 		return false, fmt.Errorf("cannot convert %T to bool", v)
 	}
