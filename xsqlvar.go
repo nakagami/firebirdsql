@@ -134,10 +134,15 @@ type xSQLVAR struct {
 	sqlsubtype int
 	sqllen     int
 	null_ok    bool
-	fieldname  string
-	relname    string
-	ownname    string
-	aliasname  string
+
+	// batchInt128 marks an INT128 parameter that a batch declares as VARCHAR.
+	// See batchMessageVars.
+	batchInt128 bool
+
+	fieldname string
+	relname   string
+	ownname   string
+	aliasname string
 
 	// arrayMeta carries the resolved system-table metadata for array-typed
 	// vars (SQL_TYPE_ARRAY); nil when the column is not an array or the

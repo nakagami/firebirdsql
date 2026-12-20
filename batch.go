@@ -36,6 +36,9 @@ const defaultPreparedBatchFlushSize = 128 * 1024
 var ErrBatchRowFailed = errors.New("batch row failed")
 
 // BatchOptions configures batches created with PrepareBatch.
+//
+// INT128 and DECFLOAT values are sent as text. If the server cannot convert one, the
+// whole Exec fails, also with ContinueOnError, and the error has no row number.
 type BatchOptions struct {
 	BufferBytes     int
 	ContinueOnError bool
@@ -119,7 +122,7 @@ func (fc *firebirdsqlConn) PrepareBatch(ctx context.Context, sql string, opts Ba
 	if xs == nil {
 		xs = []xSQLVAR{}
 	}
-	stmt.inputXsqlda = xs
+	stmt.inputXsqlda = batchMessageVars(xs)
 
 	if err := validateBatchStatement(stmt); err != nil {
 		_ = stmt.Close()
@@ -258,6 +261,9 @@ func (b *PreparedBatch) Flush(ctx context.Context) error {
 	if len(b.encodedRows) == 0 {
 		return nil
 	}
+	if err := b.fc.checkWire(); err != nil {
+		return err
+	}
 	if err := b.ensureCreated(); err != nil {
 		return err
 	}
@@ -280,6 +286,14 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return &BatchResult{}, nil
 	}
 
+	if err := b.fc.checkWire(); err != nil {
+		return nil, err
+	}
+	if b.fc.tx.needBegin { // a failed Exec rolled the transaction back
+		if err := b.fc.wp.withContextDeadline(ctx, b.fc.tx.begin); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.fc.wp.opBatchExec(b.stmt.stmtHandle, b.fc.tx.transHandle); err != nil {
 		return nil, err
 	}
@@ -292,8 +306,11 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return e
 	})
 	if err != nil {
-		_ = b.fc.wp.opBatchRelease(b.stmt.stmtHandle, op_batch_rls)
-		b.created = false
+		b.releaseBeforeFree()
+		// The rows before the failed one are stored: do not let Close commit them.
+		if b.fc.tx.isAutocommit && b.fc.checkWire() == nil {
+			b.rollback()
+		}
 		return nil, err
 	}
 
@@ -328,7 +345,7 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 
 	if b.fc.tx.isAutocommit {
 		if batchErr != nil {
-			_ = b.fc.tx.Rollback()
+			b.rollback()
 		} else if cerr := b.fc.tx.commitRetaining(ctx); cerr != nil {
 			return res, cerr
 		}
@@ -338,6 +355,14 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return res, batchErr
 	}
 	return res, nil
+}
+
+// rollback undoes a failed batch in autocommit mode. If it fails, the state of the
+// transaction is unknown, and the connection must not be used again.
+func (b *PreparedBatch) rollback() {
+	if err := b.fc.tx.Rollback(); err != nil {
+		b.fc.wp.desynced = true
+	}
 }
 
 // Cancel clears local queue and releases the server batch (op_batch_rls).
