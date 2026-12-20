@@ -2,6 +2,7 @@ package firebirdsql
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -210,22 +211,103 @@ func TestServiceLifecycleCloseDuringRead(t *testing.T) {
 	}
 }
 
+// serveServiceInfo answers every op_service_info on server with reply and reports any other
+// operation, such as op_service_detach, on other.
+func serveServiceInfo(server net.Conn, reply []byte) (answered <-chan struct{}, other <-chan int32) {
+	ans, oth := make(chan struct{}), make(chan int32, 1)
+	go func() {
+		var once sync.Once
+		word := func() (int32, error) {
+			var b [4]byte
+			_, err := io.ReadFull(server, b[:])
+			return int32(binary.BigEndian.Uint32(b[:])), err
+		}
+		skipBytes := func() error {
+			n, err := word()
+			if err == nil {
+				_, err = io.CopyN(io.Discard, server, int64(n+3)&^3)
+			}
+			return err
+		}
+		for {
+			op, err := word()
+			if err != nil {
+				return
+			}
+			if op != op_service_info {
+				oth <- op
+				return
+			}
+			// handle, incarnation, spb, items, buffer length
+			if _, err = word(); err != nil {
+				return
+			}
+			if _, err = word(); err != nil {
+				return
+			}
+			if err = skipBytes(); err != nil {
+				return
+			}
+			if err = skipBytes(); err != nil {
+				return
+			}
+			if _, err = word(); err != nil {
+				return
+			}
+			if _, err = server.Write(reply); err != nil {
+				return
+			}
+			once.Do(func() { close(ans) })
+		}
+	}()
+	return ans, oth
+}
+
 func TestServiceLifecycleCloseUnreadConsumer(t *testing.T) {
-	svc, server := servicePipe(t)
-	var f acceptFrame
-	f.opResponseFrame(0, []byte{isc_info_svc_line, 1, 0, 'x', isc_info_end})
-	delivered := make(chan struct{})
-	go func() { go io.Copy(io.Discard, server); _, _ = server.Write(f.bytes()); close(delivered) }()
-	readDone := make(chan error, 1)
-	go func() { readDone <- svc.WaitStrings(make(chan string)) }()
-	<-delivered
-	if err := svc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-readDone:
-	case <-time.After(time.Second):
-		t.Fatal("delivery leaked")
+	for _, c := range []struct {
+		name string
+		data []byte
+		read func(*ServiceManager) error
+	}{
+		{"WaitStrings", []byte{isc_info_svc_line, 1, 0, 'x', isc_info_end},
+			func(svc *ServiceManager) error { return svc.WaitStrings(make(chan string)) }},
+		{"WaitBuffer", []byte{isc_info_svc_to_eof, 1, 0, 'x', isc_info_end},
+			func(svc *ServiceManager) error { return svc.WaitBuffer(make(chan []byte)) }},
+		{"waitPoll", []byte{isc_info_svc_line, 0, 0, isc_info_svc_timeout},
+			func(svc *ServiceManager) error { return svc.WaitStrings(make(chan string)) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			svc, server := servicePipe(t)
+			var f acceptFrame
+			f.opResponseFrame(0, c.data)
+			answered, other := serveServiceInfo(server, f.bytes())
+			readDone := make(chan error, 1)
+			go func() { readDone <- c.read(svc) }()
+			select {
+			case <-answered:
+			case <-time.After(time.Second):
+				t.Fatal("no service request")
+			}
+			// A detach would wait for a reply that never comes, so the deadline makes it fail fast.
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			if err := svc.CloseContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case op := <-other:
+				t.Fatalf("Close sent operation %d while a reader owned the wire", op)
+			default:
+			}
+			select {
+			case err := <-readDone:
+				if !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("reader returned %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("delivery leaked")
+			}
+		})
 	}
 }
 
