@@ -28,8 +28,10 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,6 +42,7 @@ func TestToStoredInt(t *testing.T) {
 	numeric92 := xSQLVAR{sqltype: SQL_TYPE_LONG, sqlscale: -2}
 	bigint := xSQLVAR{sqltype: SQL_TYPE_INT64}
 	numeric184 := xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: -4}
+	integer := xSQLVAR{sqltype: SQL_TYPE_LONG}
 	smallint := xSQLVAR{sqltype: SQL_TYPE_SHORT}
 	cases := []struct {
 		x       xSQLVAR
@@ -62,12 +65,18 @@ func TestToStoredInt(t *testing.T) {
 		{numeric92, "-1.00" + strings.Repeat("5", 100), -101, false},
 		{numeric92, "0.005" + strings.Repeat("0", 100), 1, false},
 		{numeric92, "0.004" + strings.Repeat("9", 100), 0, false},
+		{numeric92, "0.0004", 0, false},
+		{numeric92, strings.Repeat("0", 100) + "1.5", 150, false},
+		{numeric92, "1.5E+1", 1500, false},
 		{numeric92, "1e-9999", 0, false},
 		{numeric92, "0e9999", 0, false},
 		{numeric92, int64(12), 1200, false},
 		{numeric92, 12, 1200, false},
 		{numeric92, uint64(12), 1200, false},
 		{numeric92, 12.34, 1234, false},
+		{numeric92, 1.005, 101, false},
+		{numeric92, -1.005, -101, false},
+		{numeric92, 0.145, 15, false},
 		{numeric92, float32(0.5), 50, false},
 		{numeric92, "21474836.47", math.MaxInt32, false},
 		{numeric92, "21474836.48", 0, true},
@@ -78,6 +87,9 @@ func TestToStoredInt(t *testing.T) {
 		{numeric92, "", 0, true},
 		{numeric92, ".", 0, true},
 		{numeric92, "--1", 0, true},
+		{numeric92, "1e", 0, true},
+		{numeric92, "12\n", 0, true},
+		{numeric92, "\t12", 0, true},
 		{numeric92, "1.2.3", 0, true},
 		{numeric92, "1/2", 0, true},
 		{numeric92, "0x10", 0, true},
@@ -87,14 +99,28 @@ func TestToStoredInt(t *testing.T) {
 		{numeric184, "-922337203685477.5808", math.MinInt64, false},
 		{numeric184, "922337203685477.5808", 0, true},
 		{numeric184, int64(math.MaxInt64), 0, true},
+		{numeric184, int64(math.MinInt64), 0, true},
+		{numeric184, int64(922337203685477), 9223372036854770000, false},
+		{numeric184, int64(922337203685478), 0, true},
 		{bigint, int64(math.MinInt64), math.MinInt64, false},
 		{bigint, uint64(math.MaxUint64), 0, true},
 		{bigint, float64(1 << 63), 0, true},
+		{bigint, uint64(math.MaxInt64), math.MaxInt64, false},
+		{bigint, uint(12), 12, false},
+		{bigint, math.NaN(), 0, true},
+		{bigint, float64(1<<52 + 1), 1<<52 + 1, false},
+		{bigint, float64(6000000000000001), 6000000000000001, false},
 		{bigint, 1.5, 2, false},
+		{integer, int64(math.MinInt32), math.MinInt32, false},
+		{integer, int64(math.MinInt32 - 1), 0, true},
 		{smallint, int64(math.MaxInt16), math.MaxInt16, false},
 		{smallint, int64(math.MaxInt16 + 1), 0, true},
 		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: 2}, int64(1250), 13, false},
 		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: 2}, "-1249", -12, false},
+		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: 2}, 1250.0, 13, false},
+		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: 2}, uint64(math.MaxUint64), 184467440737095516, false},
+		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: -19}, int64(0), 0, false},
+		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: -19}, int64(1), 0, true},
 		{xSQLVAR{sqltype: SQL_TYPE_INT64, sqlscale: -100}, int64(1), 0, true},
 	}
 	for _, c := range cases {
@@ -104,6 +130,14 @@ func TestToStoredInt(t *testing.T) {
 			require.Equal(t, c.want, got)
 		})
 	}
+}
+
+func TestToStoredIntErrors(t *testing.T) {
+	x := xSQLVAR{sqltype: SQL_TYPE_LONG, sqlscale: -2}
+	_, err := toStoredInt("abc", x)
+	require.ErrorIs(t, err, strconv.ErrSyntax)
+	_, err = toStoredInt("21474836.48", x)
+	require.ErrorIs(t, err, strconv.ErrRange)
 }
 
 // A value out of range is refused by Add, and the batch keeps its other rows.
@@ -127,7 +161,7 @@ func TestBatchAddRefusesOutOfRange(t *testing.T) {
 		}
 		pending := b.PendingBytes()
 		err = b.Add(int64(2), "327.68")
-		if err == nil || !strings.Contains(err.Error(), "out of range") {
+		if !errors.Is(err, strconv.ErrRange) {
 			return fmt.Errorf("Add: %v", err)
 		}
 		if b.PendingBytes() != pending {
@@ -141,6 +175,13 @@ func TestBatchAddRefusesOutOfRange(t *testing.T) {
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*), CAST(MAX(n) AS VARCHAR(10)) FROM t_range").Scan(&n, &s))
 	require.Equal(t, 1, n)
 	require.Equal(t, "327.67", s)
+}
+
+// batchMoney is an amount in cents that goes to the server as a decimal.
+type batchMoney int64
+
+func (m batchMoney) Value() (driver.Value, error) {
+	return fmt.Sprintf("%d.%02d", m/100, m%100), nil
 }
 
 // The number a batch stores must be the number db.Exec stores, or both must refuse it.
@@ -171,13 +212,16 @@ func TestBatchNumericLikeExec(t *testing.T) {
 	columns := map[string][]driver.Value{
 		"NUMERIC(4,2)": {"12.34", "-12.345", int64(12), 12.34, "327.67", "327.68", int64(400)},
 		"NUMERIC(9,2)": {"12.34", "5.5", "-0.05", "1.005", "-1.005", "1.5e3", " 7.1 ", int64(550), int64(-12),
-			12.34, -12.34, 0.1, 1.115, 12.345, 2.675, "21474836.47", "21474836.48", 1e10, "abc", ""},
+			12.34, -12.34, 0.1, 0.145, 1.005, -1.005, 1.115, 12.345, 2.675, "12.34\n", "\t12",
+			"0.0004", "1e", "1.5E+1", strings.Repeat("0", 30) + "1.5", batchMoney(1234),
+			"21474836.47", "21474836.48", 1e10, "abc", ""},
 		"DECIMAL(18,2)": {float64(9007199254740991), int64(9007199254740991)},
 		"DECIMAL(18,4)": {"12345678901234.5678", "-12345678901234.5678", int64(550), 0.00005, "922337203685477.5807",
 			"922337203685477.5808"},
 		"SMALLINT": {int64(32767), int64(-32768), int64(32768), "5", "5.5", 2.5, -2.5, 1.4},
-		"INTEGER":  {int64(math.MaxInt32), int64(math.MaxInt32 + 1), "42", 1.5},
-		"BIGINT":   {int64(math.MaxInt64), int64(math.MinInt64), "9223372036854775807", "9223372036854775808", 1e15},
+		"INTEGER": {int64(math.MaxInt32), int64(math.MaxInt32 + 1), int64(math.MinInt32),
+			int64(math.MinInt32 - 1), "42", 1.5},
+		"BIGINT": {int64(math.MaxInt64), int64(math.MinInt64), "9223372036854775807", "9223372036854775808", 1e15},
 	}
 	i := 0
 	for column, values := range columns {
