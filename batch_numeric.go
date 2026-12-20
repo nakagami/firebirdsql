@@ -87,6 +87,9 @@ func toStoredInt(arg driver.Value, x xSQLVAR) (int64, error) {
 // scaleInt returns n / 10^scale, rounded half away from zero. ok is false if the result does
 // not fit int64.
 func scaleInt(n int64, scale int) (v int64, ok bool) {
+	if scale == 0 {
+		return n, true
+	}
 	if scale > 0 || scale < -18 { // 10^18 is the largest power of ten in int64
 		return scaleBig(big.NewInt(n), scale)
 	}
