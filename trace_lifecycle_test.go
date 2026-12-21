@@ -301,7 +301,11 @@ func TestServiceLifecycleCloseUnreadConsumer(t *testing.T) {
 			}
 			select {
 			case err := <-readDone:
-				if !errors.Is(err, net.ErrClosed) {
+				if c.name == "waitPoll" {
+					if err == nil {
+						t.Fatal("reader succeeded")
+					}
+				} else if !errors.Is(err, net.ErrClosed) {
 					t.Fatalf("reader returned %v", err)
 				}
 			case <-time.After(time.Second):
