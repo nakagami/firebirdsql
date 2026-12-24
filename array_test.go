@@ -171,6 +171,34 @@ func TestEncodeSliceTooLongElement(t *testing.T) {
 	require.Contains(t, err.Error(), "too long")
 }
 
+func TestEncodeSliceTooLongElementMessage(t *testing.T) {
+	for _, c := range []struct {
+		charset string
+		elem    any
+		text    string
+	}{
+		{"UTF8", "toolong", "toolong"},
+		{"UTF8", []byte("toolong"), "toolong"},
+		{"UTF8", int64(100000), "100000"},
+		{"UTF8", 1234.5, "1234.5"},
+		{"WIN1251", "привет", "привет"}, // the message keeps UTF-8, not the encoded bytes
+	} {
+		p := &wireProtocol{charset: c.charset}
+		for _, x := range []struct {
+			typeID   int
+			typeName string
+			length   uint32
+		}{
+			{SQL_TYPE_TEXT, "CHAR", 4},
+			{SQL_TYPE_VARYING, "VARCHAR", 5},
+		} {
+			_, err := p.encodeArrayElement(&ArrayMeta{TypeID: x.typeID, Length: x.length}, c.elem)
+			want := fmt.Sprintf("value %q too long for %s(%d) array element", c.text, x.typeName, x.length)
+			require.EqualError(t, err, want, "%s %v", c.charset, c.elem)
+		}
+	}
+}
+
 func TestEncodeScaledNumeric(t *testing.T) {
 	p := &wireProtocol{charset: "UTF8"}
 	meta := &ArrayMeta{TypeID: SQL_TYPE_INT64, BlrTypeID: 16, Scale: -2, Length: 8, FieldBytes: 8,

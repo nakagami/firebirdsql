@@ -348,12 +348,9 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 		}
 		return b8[:4], nil
 	case SQL_TYPE_TEXT:
-		enc, err := p.encodeText(e)
+		enc, err := p.encodeArrayText(e, "CHAR", int(meta.Length))
 		if err != nil {
 			return nil, err
-		}
-		if len(enc) > int(meta.Length) {
-			return nil, fmt.Errorf("value %q too long for CHAR(%d) array element", e, meta.Length)
 		}
 		out := make([]byte, roundUp4(int(meta.Length)))
 		for i := range out {
@@ -362,12 +359,9 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 		copy(out, enc)
 		return out, nil
 	case SQL_TYPE_VARYING:
-		enc, err := p.encodeText(e)
+		enc, err := p.encodeArrayText(e, "VARCHAR", int(meta.Length))
 		if err != nil {
 			return nil, err
-		}
-		if len(enc) > int(meta.Length) {
-			return nil, fmt.Errorf("value %q too long for VARCHAR(%d) array element", e, meta.Length)
 		}
 		out := make([]byte, 4+roundUp4(len(enc)))
 		binary.BigEndian.PutUint32(out[:4], uint32(len(enc)))
@@ -403,6 +397,22 @@ func (p *wireProtocol) encodeArrayElement(meta *ArrayMeta, e any) ([]byte, error
 	default:
 		return nil, fmt.Errorf("unsupported array element type %s", (&xSQLVAR{sqltype: meta.TypeID}).typename())
 	}
+}
+
+// encodeArrayText is encodeText for an array element: the result must fit into typeName(length).
+func (p *wireProtocol) encodeArrayText(e any, typeName string, length int) ([]byte, error) {
+	enc, err := p.encodeText(e)
+	if err != nil {
+		return nil, err
+	}
+	if len(enc) > length {
+		s, err := toString(e) // %q of a number would print a rune
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("value %q too long for %s(%d) array element", s, typeName, length)
+	}
+	return enc, nil
 }
 
 // sliceWireElementSize returns the wire bytes of one element in the element-
