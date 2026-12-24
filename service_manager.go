@@ -340,6 +340,9 @@ func (svc *ServiceManager) Close() error {
 func (svc *ServiceManager) CloseContext(ctx context.Context) error {
 	svc.init()
 	svc.closeOnce.Do(func() {
+		// Take the lock before waking a reader: a reader that has just let it go would
+		// make the stream look idle, and the detach would wait for a busy server.
+		idle := svc.mu.TryLock()
 		close(svc.done)
 		closeSocket := func() error {
 			err := svc.wp.conn.Close()
@@ -348,7 +351,7 @@ func (svc *ServiceManager) CloseContext(ctx context.Context) error {
 			}
 			return err
 		}
-		if !svc.mu.TryLock() {
+		if !idle {
 			svc.closeErr = closeSocket()
 			svc.mu.Lock()
 		} else {
