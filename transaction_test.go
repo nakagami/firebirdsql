@@ -667,9 +667,17 @@ func TestIssue136(t *testing.T) {
 	}()
 
 	observedAt := make([]time.Time, rowCount)
-	deadline := time.Now().Add(time.Duration(rowCount)*writeSpacing + visibilitySLA)
+	// The deadline counts from the last write: how long the writes take depends on the disk.
+	var deadline time.Time
 	seen := 0
-	for seen < rowCount && time.Now().Before(deadline) {
+	for seen < rowCount && (deadline.IsZero() || time.Now().Before(deadline)) {
+		if deadline.IsZero() {
+			select {
+			case <-writeDone:
+				deadline = time.Now().Add(visibilitySLA)
+			default:
+			}
+		}
 		var max int
 		err := readDB.QueryRow("SELECT COALESCE(MAX(i), -1) FROM numbers").Scan(&max)
 		if err != nil {
