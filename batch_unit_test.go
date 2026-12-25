@@ -310,7 +310,7 @@ func TestBatchTwoRepliesAlwaysRead(t *testing.T) {
 						t.Fatalf("err = %v, want the server's refusal", err)
 					}
 				}
-				if p.desynced {
+				if p.desynced.Load() {
 					t.Fatal("desynced after two replies read in full")
 				}
 				handle, _, _, err := p.opResponse()
@@ -334,7 +334,7 @@ func TestBatchTwoRepliesAlwaysRead(t *testing.T) {
 				if err == nil || errors.As(err, &fbErr) {
 					t.Fatalf("err = %v, want a read error", err)
 				}
-				if !p.desynced {
+				if !p.desynced.Load() {
 					t.Fatal("not desynced after a reply cut short")
 				}
 			})
@@ -415,7 +415,7 @@ func TestBatchRefusedReleaseKeepsWire(t *testing.T) {
 func TestBatchReleaseSkippedOnDesyncedWire(t *testing.T) {
 	newBatch := func() (*PreparedBatch, *firebirdsqlConn, *packetLog) {
 		fc, log := batchTestConn(nil)
-		fc.wp.desynced = true
+		fc.wp.desynced.Store(true)
 		return &PreparedBatch{fc: fc, stmt: &firebirdsqlStmt{fc: fc, stmtHandle: 2}, created: true}, fc, log
 	}
 
@@ -576,7 +576,7 @@ func TestCloseCursorWritesNothing(t *testing.T) {
 				if lazy {
 					fc.wp.acceptType = ptype_lazy_send
 				}
-				fc.wp.desynced = true
+				fc.wp.desynced.Store(true)
 				stmt := &firebirdsqlStmt{fc: fc, stmtHandle: 2, stmtType: stmtType}
 				if err := stmt.closeCursor(); !errors.Is(err, driver.ErrBadConn) {
 					t.Fatalf("closeCursor err = %v, want driver.ErrBadConn", err)

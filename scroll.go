@@ -55,23 +55,25 @@ type ScrollableStmt struct {
 //	    return e
 //	})
 func (fc *firebirdsqlConn) QueryScrollable(ctx context.Context, query string, args ...driver.Value) (*ScrollableStmt, error) {
+	if err := fc.checkWire(); err != nil {
+		return nil, err
+	}
 	if fc.wp.protocolVersion < PROTOCOL_VERSION18 {
 		return nil, fmt.Errorf("firebirdsql: scrollable cursors require wire protocol 18+, got %d", fc.wp.protocolVersion)
 	}
-	if fc.tx.needBegin {
-		if err := fc.tx.begin(); err != nil {
-			return nil, err
-		}
+	if err := fc.beginIfNeeded(); err != nil {
+		return nil, err
 	}
 	stmt, err := newFirebirdsqlStmt(fc, query)
 	if err != nil {
-		return nil, err
+		return nil, fc.wp.preExecErr(err)
 	}
 	if stmt.stmtType == isc_info_sql_stmt_exec_procedure {
 		_ = stmt.Close()
 		return nil, errors.New("firebirdsql: scrollable cursors are not supported for EXECUTE PROCEDURE")
 	}
 	if err = stmt.ensureInputXsqlda(args); err != nil {
+		err = fc.wp.preExecErr(err)
 		_ = stmt.Close()
 		return nil, err
 	}
@@ -81,6 +83,7 @@ func (fc *firebirdsqlConn) QueryScrollable(ctx context.Context, query string, ar
 	err = fc.wp.opExecute(stmt, args, stmt.inputXsqlda)
 	fc.wp.cursorFlags = prev
 	if err != nil {
+		err = fc.wp.preExecErr(err)
 		_ = stmt.Close()
 		return nil, err
 	}
@@ -98,6 +101,9 @@ func (fc *firebirdsqlConn) QueryScrollable(ctx context.Context, query string, ar
 func (s *ScrollableStmt) Fetch(orientation int32, offset int32, count int32) ([][]driver.Value, bool, error) {
 	if s == nil || s.stmt == nil {
 		return nil, false, driver.ErrBadConn
+	}
+	if err := s.stmt.fc.checkWire(); err != nil {
+		return nil, false, err
 	}
 	if count <= 0 {
 		return nil, false, fmt.Errorf("firebirdsql: Fetch count must be > 0")
