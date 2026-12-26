@@ -143,10 +143,11 @@ func (fc *firebirdsqlConn) ProtocolVersion() int {
 // the connection to the pool: a connection whose wire was left mid-exchange (a
 // bounded read gave up, a context ended during a round-trip, or a batch request's
 // replies could not be read in full) is discarded instead of serving the next query
-// with the previous exchange's late response.
+// with the previous exchange's late response. So is a connection that ran out of
+// server handles, which would fail every later prepare.
 // Unlike driver.ErrBadConn this does not make database/sql retry the statement.
 func (fc *firebirdsqlConn) IsValid() bool {
-	return !fc.wp.desynced
+	return !fc.wp.desynced && !fc.wp.handlesExhausted
 }
 
 // errConnDesynced is returned instead of writing to a connection whose wire is desynced.

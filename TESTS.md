@@ -106,6 +106,7 @@ Legend: ✅ pass · ⏭️ skip (version/capability gate or server configuration
 | Test | What it verifies | FB 4.0 |
 |---|---|:-:|
 | `TestPrepareErrorFreesStatement` | 50 failed prepares on one connection, in autocommit mode and in explicit transactions, leave no statement handle on the server | ✅ pass |
+| `TestHandleExhaustionRetiresConnection` | A connection that ran out of server handles is dropped from the pool after rollback, the original error is returned, the next transaction commits once on a new connection; an ordinary prepare error keeps the connection | ✅ pass |
 
 ### Additions to existing files
 

@@ -26,6 +26,7 @@ package firebirdsql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -95,4 +96,69 @@ func TestPrepareErrorFreesStatement(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM T").Scan(&n))
 		})
 	}
+}
+
+// A connection that ran out of handles fails every later prepare, so the pool
+// must drop it. The failed write is not retried on the new connection.
+func TestHandleExhaustionRetiresConnection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("allocates 65000 statements")
+	}
+	_, dsn, _ := createTestDatabaseWithDDL(t, "exhaust_",
+		`CREATE TABLE T (ID INTEGER)`, `INSERT INTO T VALUES (0)`)
+	db := openTestDatabase(t, dsn)
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+
+	attachment := func() (id int64) {
+		require.NoError(t, db.QueryRow("SELECT CURRENT_CONNECTION FROM RDB$DATABASE").Scan(&id))
+		return id
+	}
+	const update = "UPDATE T SET ID = ID + 1"
+
+	exhausted := attachment()
+	_, err := db.Exec("SELECT NO_SUCH_COLUMN FROM T")
+	requireGDSError(t, err, ISCDsqlFieldErr)
+	require.Equal(t, exhausted, attachment(), "an ordinary prepare error dropped the connection")
+
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	require.NoError(t, conn.Raw(func(dc any) error {
+		wp := dc.(*firebirdsqlConn).wp
+		for i := 1; i <= 64990; i++ {
+			if err := wp.opAllocateStatement(); err != nil {
+				return err
+			}
+			// a lazy server holds the response back until the next request
+			wp.lazyResponseCount++
+			if i%500 == 0 {
+				if err := dc.(driver.Pinger).Ping(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, conn.Close())
+	require.Equal(t, exhausted, attachment())
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	for i := 0; i < 20 && err == nil; i++ {
+		_, err = tx.Prepare(update)
+	}
+	requireGDSError(t, err, ISCTooManyHandles)
+	require.NotErrorIs(t, err, driver.ErrBadConn)
+	require.NoError(t, tx.Rollback())
+
+	tx, err = db.Begin()
+	require.NoError(t, err)
+	_, err = tx.Exec(update)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	var id int
+	require.NoError(t, db.QueryRow("SELECT ID FROM T").Scan(&id))
+	require.Equal(t, 1, id)
+	require.NotEqual(t, exhausted, attachment())
 }
