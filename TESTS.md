@@ -101,6 +101,12 @@ Legend: ✅ pass · ⏭️ skip (version/capability gate or server configuration
 | `TestDeferredCursorCloseFollowedBy` | Every request that can follow a queued close on one connection (query, blob read, statement error, insert + commit, rollback, drop, prepare, ping, connection close) gets its own response, never a skipped one | ✅ pass | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
 | `TestDeferredCursorCloseConcurrent` | Queries and updates from 8 goroutines over a 4-connection pool, deferred closes interleaving with other requests | ✅ pass | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
 
+### Failed prepare — prepare_error_live_test.go
+
+| Test | What it verifies | FB 4.0 |
+|---|---|:-:|
+| `TestPrepareErrorFreesStatement` | 50 failed prepares on one connection, in autocommit mode and in explicit transactions, leave no statement handle on the server | ✅ pass |
+
 ### Additions to existing files
 
 | Test | What it verifies | FB 2.5 | FB 3.0 | FB 4.0 | FB 5.0 |
