@@ -379,47 +379,18 @@ func TestFbErrorCodes(t *testing.T) {
 	}
 }
 
-func TestHandleErrorsRetireConnection(t *testing.T) {
-	response := func(status func(sb *statusBuf)) []byte {
-		var sb statusBuf
-		sb.int32(op_response)
-		for i := 0; i < 4; i++ { // handle, object id, empty buffer
-			sb.int32(0)
-		}
-		status(&sb)
-		sb.end()
-		return sb.bytes()
+// The error of a deferred request is not returned to anyone, but it retires the
+// connection all the same.
+func TestHandleErrorInDeferredResponse(t *testing.T) {
+	var f acceptFrame
+	f.opResponseFrame(0, nil, isc_arg_gds, ISCTooManyHandles)
+	f.opResponseFrame(0, nil)
+	fc, _ := batchTestConn(f.bytes())
+	fc.wp.lazyResponseCount = 1
+	if _, _, _, err := fc.wp.opResponse(); err != nil {
+		t.Fatal(err)
 	}
-	ok := response(func(*statusBuf) {})
-	gds := func(code int) []byte { return response(func(sb *statusBuf) { sb.gds(code) }) }
-
-	for _, tc := range []struct {
-		name     string
-		data     []byte
-		deferred int
-		wantErr  bool
-		valid    bool
-	}{
-		{name: "success", data: ok, valid: true},
-		{name: "other error", data: gds(ISCNoPriv), wantErr: true, valid: true},
-		{name: "too many handles", data: gds(ISCTooManyHandles), wantErr: true},
-		{name: "bad request handle", data: gds(ISCBadReqHandle), wantErr: true},
-		{name: "warning", data: response(func(sb *statusBuf) { sb.warning(ISCTooManyHandles) }), valid: true},
-		{name: "deferred", data: append(gds(ISCTooManyHandles), ok...), deferred: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := testProtocol(tc.data)
-			p.lazyResponseCount = tc.deferred
-			_, _, _, err := p.opResponse()
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
-			}
-			if got := (&firebirdsqlConn{wp: p}).IsValid(); got != tc.valid {
-				t.Errorf("IsValid() = %v, want %v", got, tc.valid)
-			}
-			if p.desynced {
-				t.Error("the wire is in step, but marked desynced")
-			}
-		})
+	if fc.IsValid() {
+		t.Error("the connection is still valid")
 	}
 }

@@ -103,10 +103,10 @@ Legend: ✅ pass · ⏭️ skip (version/capability gate or server configuration
 
 ### Failed prepare — prepare_error_live_test.go
 
-| Test | What it verifies | FB 4.0 |
-|---|---|:-:|
-| `TestPrepareErrorFreesStatement` | 50 failed prepares on one connection, in autocommit mode and in explicit transactions, leave no statement handle on the server | ✅ pass |
-| `TestHandleExhaustionRetiresConnection` | A connection that ran out of server handles is dropped from the pool after rollback, the original error is returned, the next transaction commits once on a new connection; an ordinary prepare error keeps the connection | ✅ pass |
+| Test | What it verifies | FB 2.5 | FB 3.0 | FB 4.0 | FB 5.0 |
+|---|---|:-:|:-:|:-:|:-:|
+| `TestPrepareErrorFreesStatement` | 50 failed prepares on one connection, in autocommit mode and in explicit transactions, leave no statement handle on the server | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestHandleExhaustionRetiresConnection` | A connection that ran out of server handles is dropped from the pool after rollback, the original error is returned, the next transaction commits once on a new connection; an ordinary prepare error keeps the connection | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
 
 ### Additions to existing files
 
