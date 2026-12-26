@@ -378,3 +378,19 @@ func TestFbErrorCodes(t *testing.T) {
 		})
 	}
 }
+
+// The error of a deferred request is not returned to anyone, but it retires the
+// connection all the same.
+func TestHandleErrorInDeferredResponse(t *testing.T) {
+	var f acceptFrame
+	f.opResponseFrame(0, nil, isc_arg_gds, ISCTooManyHandles)
+	f.opResponseFrame(0, nil)
+	fc, _ := batchTestConn(f.bytes())
+	fc.wp.lazyResponseCount = 1
+	if _, _, _, err := fc.wp.opResponse(); err != nil {
+		t.Fatal(err)
+	}
+	if fc.IsValid() {
+		t.Error("the connection is still valid")
+	}
+}

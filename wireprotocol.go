@@ -112,6 +112,12 @@ type wireProtocol struct {
 	// to that exchange, so Close drops the socket instead of talking to the server.
 	desynced bool
 
+	// handlesExhausted is set when the server has no handle left for this
+	// connection, or did not know a handle the driver sent (see noteHandleErrors).
+	// The wire is still in step, so rollback and Close run as usual; IsValid
+	// reports false.
+	handlesExhausted bool
+
 	protocolVersion    int32
 	acceptArchitecture int32
 	acceptType         int32
@@ -546,6 +552,8 @@ func (p *wireProtocol) _parse_op_response() (int32, []byte, []byte, error) {
 		return h, oid, buf, fmt.Errorf("protocol error during status vector parsing: %w", errV)
 	}
 
+	p.noteHandleErrors(sv.gdsCodes)
+
 	// Check if any Firebird errors were returned in the status vector
 	if len(sv.gdsCodes) > 0 || sv.sqlCode != 0 {
 		sqlState := sv.sqlState
@@ -567,6 +575,16 @@ func (p *wireProtocol) _parse_op_response() (int32, []byte, []byte, error) {
 	}
 
 	return h, oid, buf, nil
+}
+
+// noteHandleErrors sets handlesExhausted when a response carries an error that
+// says the connection's handles are used up or broken. Such a connection fails
+// every later prepare, so it must not go back to the pool. Responses to deferred
+// requests count too, although their errors are otherwise ignored.
+func (p *wireProtocol) noteHandleErrors(gdsCodes []int) {
+	if slices.Contains(gdsCodes, ISCTooManyHandles) || slices.Contains(gdsCodes, ISCBadReqHandle) {
+		p.handlesExhausted = true
+	}
 }
 
 // _guess_wire_crypt picks a wire-encryption cipher by walking the client's
