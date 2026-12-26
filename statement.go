@@ -168,11 +168,14 @@ func (stmt *firebirdsqlStmt) hardDropAfterGrace(stop <-chan struct{}) {
 	select {
 	case <-stop:
 	case <-timer.C:
-		wp.cancelHardDropOnce.Do(func() {
-			_ = wp.conn.Close()
-		})
+		_ = wp.closeConn()
 	}
 }
+
+// enforceDeadlineMargin is the slack added to ctx.Deadline() when setting the
+// fallback OS socket deadline (see enforceDeadline). It is a var rather than a
+// const only so unit tests can shorten it.
+var enforceDeadlineMargin = 3 * time.Second
 
 func contextErrOrDeadlineExceeded(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -195,7 +198,7 @@ func (stmt *firebirdsqlStmt) enforceDeadline(ctx context.Context) func() {
 	if !ok {
 		return func() {}
 	}
-	stmt.fc.wp.conn.SetDeadline(dl.Add(3 * time.Second))
+	stmt.fc.wp.conn.SetDeadline(dl.Add(enforceDeadlineMargin))
 	return func() { stmt.fc.wp.conn.SetDeadline(time.Time{}) }
 }
 
@@ -208,6 +211,48 @@ func (stmt *firebirdsqlStmt) cancelAndDrain() error {
 	stmt.fc.wp.opCancel(fb_cancel_raise)
 	_, _, _, err := stmt.fc.wp.opResponseTimeout(abandonReadTimeout)
 	return err
+}
+
+// finishReadDisposition handles post-read cancellation/deadline cleanup for a
+// blocking wire read after op_execute / op_execute2.
+//
+// If the OS deadline fired it drains the cancel ack. If the context ended, the
+// context error is preserved in the returned error without wrapping
+// driver.ErrBadConn (so database/sql never retries an already-executed
+// statement). The wire is marked desynced only when the exchange was left out
+// of sync (non-*FbError failure, or a completed statement abandoned before
+// autocommit commitRetaining); a clean server *FbError (e.g. ISCCancelled)
+// leaves the wire in step so an explicit transaction can continue and commit.
+func (stmt *firebirdsqlStmt) finishReadDisposition(ctx context.Context, err error) error {
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			// OS deadline fired (sysmon was starved or server ignored op_cancel).
+			// Send op_cancel and read the acknowledgement.
+			err = stmt.cancelAndDrain()
+			if err == nil {
+				// Drain saw a normal op_response after the OS deadline fired (e.g.
+				// a statement that finished before cancel arrived): never turn an
+				// interrupted read into a silent (nil, nil) return.
+				err = os.ErrDeadlineExceeded
+			}
+		}
+		return stmt.fc.wp.settleWireRead(ctx, err)
+	}
+	if cerr := contextErrOrDeadlineExceeded(ctx); cerr != nil {
+		if stmt.fc.tx != nil && stmt.fc.tx.isAutocommit {
+			// Skipping commitRetaining would leave uncommitted work on a pooled
+			// connection; evict it so the server rolls back on disconnect.
+			stmt.fc.wp.desynced.Store(true)
+		} else if stmt.stmtType == isc_info_sql_stmt_select ||
+			stmt.stmtType == isc_info_sql_stmt_select_for_upd {
+			// Clear any armed enforceDeadline before closing the cursor so a
+			// reused prepared statement can be executed again.
+			stmt.fc.wp.conn.SetDeadline(time.Time{})
+			_ = stmt.freeStatement(DSQL_close)
+		}
+		return cerr
+	}
+	return nil
 }
 
 // ensureInputXsqlda fetches bind-parameter metadata on first execute with args.
@@ -232,7 +277,10 @@ func (stmt *firebirdsqlStmt) ensureInputXsqlda(args []driver.Value) error {
 // re-prepare of a freed handle, bind metadata) bounded by ctx. It returns the
 // statement to execute, which is a new one when the handle had been freed.
 func (stmt *firebirdsqlStmt) prepareExecute(ctx context.Context, args []driver.Value) (*firebirdsqlStmt, error) {
-	err := stmt.fc.wp.withContextDeadline(ctx, func() error {
+	if err := stmt.fc.checkWire(); err != nil {
+		return stmt, err
+	}
+	err := stmt.fc.wp.withContextDeadlineBadConn(ctx, func() error {
 		if stmt.fc.tx.needBegin {
 			if err := stmt.fc.tx.begin(); err != nil {
 				return err
@@ -250,13 +298,13 @@ func (stmt *firebirdsqlStmt) prepareExecute(ctx context.Context, args []driver.V
 	return stmt, err
 }
 
-func (stmt *firebirdsqlStmt) exec(ctx context.Context, args []driver.Value) (result driver.Result, err error) {
+func (stmt *firebirdsqlStmt) exec(ctx context.Context, args []driver.Value) (driver.Result, error) {
+	var err error
 	if stmt, err = stmt.prepareExecute(ctx, args); err != nil {
-		return
+		return nil, err
 	}
-	err = stmt.fc.wp.opExecute(stmt, args, stmt.inputXsqlda)
-	if err != nil {
-		return
+	if err = stmt.fc.wp.opExecute(stmt, args, stmt.inputXsqlda); err != nil {
+		return nil, stmt.fc.wp.preExecErr(err)
 	}
 
 	// Fallback OS-level deadline (see enforceDeadline): unblocks the read when sysmon
@@ -267,44 +315,26 @@ func (stmt *firebirdsqlStmt) exec(ctx context.Context, args []driver.Value) (res
 		_, _, _, e := stmt.fc.wp.opResponse()
 		return e
 	})
-
-	// Deadline-abandon disposition: drain the cancel ack if the OS deadline fired, then evict
-	// (ErrBadConn) if the ctx deadline has passed. This block is repeated verbatim at the other
-	// three blocking-read sites (exec's opInfoSql read; query's exec_procedure and select reads) —
-	// keep all four in sync.
-	if err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			// OS deadline fired (sysmon was starved). The read was cleanly
-			// interrupted before the server sent any data; send op_cancel now
-			// and read the server's cancellation acknowledgement.
-			err = stmt.cancelAndDrain()
-		}
-		if contextErrOrDeadlineExceeded(ctx) != nil {
-			return result, fmt.Errorf("%w: %w", err, driver.ErrBadConn)
-		}
-		return
-	}
-	if cerr := contextErrOrDeadlineExceeded(ctx); cerr != nil {
-		return result, fmt.Errorf("%w: %w", cerr, driver.ErrBadConn)
+	if err = stmt.finishReadDisposition(ctx, err); err != nil {
+		return nil, err
 	}
 
-	err = stmt.fc.wp.opInfoSql(stmt.stmtHandle, []byte{isc_info_sql_records})
-	if err != nil {
-		return
+	if err = stmt.fc.wp.opInfoSql(stmt.stmtHandle, []byte{isc_info_sql_records}); err != nil {
+		return nil, stmt.fc.wp.settleWireRead(ctx, err)
 	}
 
 	_, _, buf, err := stmt.fc.wp.opResponse()
 	if err != nil {
-		// Mirror the 1st-read defense (above): this opInfoSql records read is bounded by the
-		// still-armed enforceDeadline, so it cannot hang, but on a ctx-deadline abandon the
-		// wire is desynced — cancel/drain and evict rather than pool the poisoned conn.
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			err = stmt.cancelAndDrain()
+		// op_info_sql is not cancellable via op_cancel, so do not stall in
+		// cancelAndDrain on os.ErrDeadlineExceeded. Because op_execute already
+		// succeeded, skipping commitRetaining in autocommit mode would leave
+		// uncommitted DML on a pooled conn (or let fc.exec's defer stmt.Close
+		// silently commit it), so always mark desynced on non-*FbError or in
+		// autocommit mode without wrapping driver.ErrBadConn.
+		if stmt.fc.tx != nil && stmt.fc.tx.isAutocommit {
+			stmt.fc.wp.desynced.Store(true)
 		}
-		if contextErrOrDeadlineExceeded(ctx) != nil {
-			return result, fmt.Errorf("%w: %w", err, driver.ErrBadConn)
-		}
-		return
+		return nil, stmt.fc.wp.settleWireRead(ctx, err)
 	}
 
 	records, countErr := decodeStatementRecords(buf)
@@ -314,6 +344,7 @@ func (stmt *firebirdsqlStmt) exec(ctx context.Context, args []driver.Value) (res
 	}
 	// Execution already succeeded. Invalid count metadata belongs to RowsAffected,
 	// never to Exec's error (and must not prevent the existing autocommit).
+	var result driver.Result
 	if countErr != nil {
 		result = &firebirdsqlResultCountError{err: countErr}
 	} else {
@@ -325,7 +356,7 @@ func (stmt *firebirdsqlStmt) exec(ctx context.Context, args []driver.Value) (res
 			return result, cerr
 		}
 	}
-	return
+	return result, nil
 }
 
 func (stmt *firebirdsqlStmt) Exec(args []driver.Value) (result driver.Result, err error) {
@@ -344,7 +375,7 @@ func (stmt *firebirdsqlStmt) query(ctx context.Context, args []driver.Value) (dr
 	if stmt.stmtType == isc_info_sql_stmt_exec_procedure {
 		err = stmt.fc.wp.opExecute2(stmt, args, stmt.blr, stmt.inputXsqlda)
 		if err != nil {
-			return nil, err
+			return nil, stmt.fc.wp.preExecErr(err)
 		}
 
 		defer stmt.enforceDeadline(ctx)()
@@ -359,24 +390,15 @@ func (stmt *firebirdsqlStmt) query(ctx context.Context, args []driver.Value) (dr
 			_, _, _, e = stmt.fc.wp.opResponse()
 			return e
 		})
-		if err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				err = stmt.cancelAndDrain()
-			}
-			if contextErrOrDeadlineExceeded(ctx) != nil {
-				return nil, fmt.Errorf("%w: %w", err, driver.ErrBadConn)
-			}
+		if err = stmt.finishReadDisposition(ctx, err); err != nil {
 			return nil, err
-		}
-		if cerr := contextErrOrDeadlineExceeded(ctx); cerr != nil {
-			return nil, fmt.Errorf("%w: %w", cerr, driver.ErrBadConn)
 		}
 
 		rows = newFirebirdsqlRows(ctx, stmt, result)
 	} else {
 		err := stmt.fc.wp.opExecute(stmt, args, stmt.inputXsqlda)
 		if err != nil {
-			return nil, err
+			return nil, stmt.fc.wp.preExecErr(err)
 		}
 
 		defer stmt.enforceDeadline(ctx)()
@@ -385,18 +407,8 @@ func (stmt *firebirdsqlStmt) query(ctx context.Context, args []driver.Value) (dr
 			_, _, _, e := stmt.fc.wp.opResponse()
 			return e
 		})
-
-		if err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				err = stmt.cancelAndDrain()
-			}
-			if contextErrOrDeadlineExceeded(ctx) != nil {
-				return nil, fmt.Errorf("%w: %w", err, driver.ErrBadConn)
-			}
+		if err = stmt.finishReadDisposition(ctx, err); err != nil {
 			return nil, err
-		}
-		if cerr := contextErrOrDeadlineExceeded(ctx); cerr != nil {
-			return nil, fmt.Errorf("%w: %w", cerr, driver.ErrBadConn)
 		}
 
 		rows = newFirebirdsqlRows(ctx, stmt, nil)

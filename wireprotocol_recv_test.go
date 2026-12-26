@@ -104,7 +104,7 @@ func TestOpResponseTimeoutLazyMarksDesynced(t *testing.T) {
 	if _, _, _, err := p.opResponseTimeout(200 * time.Millisecond); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("want os.ErrDeadlineExceeded, got %v", err)
 	}
-	if !p.desynced {
+	if !p.desynced.Load() {
 		t.Fatal("wire not marked desynced")
 	}
 }

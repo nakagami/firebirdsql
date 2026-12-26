@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kardianos/osext"
@@ -103,14 +105,18 @@ type wireProtocol struct {
 	buf []byte
 
 	conn     wireChannel
+	writeMu  sync.Mutex // serializes socket writes between main goroutine and withCancelWatcher's opCancel
 	dbHandle int32
 	addr     string
 
 	// desynced is set when a context abandoned a request/response exchange
-	// halfway (see withContextDeadline), or when a batch request's replies could
-	// not be read in full (receiveTwoResponses): the next bytes on the wire belong
-	// to that exchange, so Close drops the socket instead of talking to the server.
-	desynced bool
+	// halfway (see withContextDeadline), a wire read/write failed, or a batch
+	// request's replies could not be read in full (receiveTwoResponses): the
+	// wire can no longer be trusted, so IsValid rejects the connection and
+	// Close drops the socket instead of talking to the server. Atomic because
+	// withCancelWatcher's opCancel / hardDropAfterGrace can run concurrently
+	// with main-goroutine reads and IsValid.
+	desynced atomic.Bool
 
 	protocolVersion    int32
 	acceptArchitecture int32
@@ -164,11 +170,11 @@ type wireProtocol struct {
 	// returned within cancelHardDropGrace, close the socket. FB does not
 	// honor op_cancel raise for waits inside an executing statement (e.g.
 	// a lock wait inside a running SP), so without this the read can
-	// outlive any client timeout. cancelHardDropOnce guards the one-shot
-	// close; the connection is dead either way once dropped.
+	// outlive any client timeout. closeOnce guards the one-shot socket close
+	// shared between hardDropAfterGrace and firebirdsqlConn.Close.
 	cancelHardDrop      bool
 	cancelHardDropGrace time.Duration
-	cancelHardDropOnce  sync.Once
+	closeOnce           sync.Once
 }
 
 func newWireProtocol(addr string, timezone string, charset string) (*wireProtocol, error) {
@@ -291,7 +297,90 @@ func (p *wireProtocol) uid(user string, password string, authPluginName string, 
 	}, nil)
 }
 
-func (p *wireProtocol) sendPackets() (written int, err error) {
+// closeConn closes the underlying socket at most once and marks the wire
+// desynced. Shared by firebirdsqlConn.Close and hardDropAfterGrace so a
+// hard-dropped socket is never left IsValid()==true or double-closed.
+func (p *wireProtocol) closeConn() error {
+	var err error
+	p.closeOnce.Do(func() {
+		p.desynced.Store(true)
+		err = p.conn.Close()
+	})
+	return err
+}
+
+// isServerError reports whether err is a complete Firebird status-vector reply,
+// meaning the wire framing remains synchronized.
+func isServerError(err error) bool {
+	var fbErr *FbError
+	return errors.As(err, &fbErr)
+}
+
+// wrapContextErr attaches an expired context error to err without dropping err
+// or double-wrapping cerr.
+func wrapContextErr(ctx context.Context, err error) error {
+	cerr := contextErrOrDeadlineExceeded(ctx)
+	if cerr == nil {
+		return err
+	}
+	if err == nil {
+		return cerr
+	}
+	if errors.Is(err, cerr) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, cerr)
+}
+
+// preExecErr promotes any non-*FbError that left the wire desynced (write or
+// read failure) to wrap driver.ErrBadConn while preserving the underlying error.
+// Call strictly BEFORE server-side execution could have started — both at
+// pre-execution driver entry points (safe for database/sql to retry on a dead
+// idle pooled conn) and at pre-execution sql.Conn.Raw entry points (closes the
+// held *sql.Conn immediately). Never call after execution has begun.
+func (p *wireProtocol) preExecErr(err error) error {
+	if err == nil || isServerError(err) || errors.Is(err, driver.ErrBadConn) {
+		return err
+	}
+	if p.desynced.Load() {
+		return fmt.Errorf("%w: %w", err, driver.ErrBadConn)
+	}
+	return err
+}
+
+// settleWireRead marks non-*FbError failures desynced and attaches any expired
+// context error while preserving the underlying error.
+func (p *wireProtocol) settleWireRead(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if !isServerError(err) {
+		p.desynced.Store(true)
+	}
+	return wrapContextErr(ctx, err)
+}
+
+func (p *wireProtocol) writeBytesAndFlush(data []byte) (written int, err error) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	for written < len(data) {
+		var n int
+		n, err = p.conn.Write(data[written:])
+		if err != nil {
+			break
+		}
+		written += n
+	}
+	if err == nil {
+		err = p.conn.Flush()
+	}
+	if err != nil {
+		p.desynced.Store(true)
+	}
+	return written, err
+}
+
+func (p *wireProtocol) sendPackets() (int, error) {
 	p.debugPrint("\tsendPackets():%v", p.buf)
 	if len(p.pendingFree) > 0 {
 		// the deferred frees travel in the same write, ahead of the request;
@@ -301,25 +390,9 @@ func (p *wireProtocol) sendPackets() (written int, err error) {
 		p.pendingFree = nil
 		p.pendingFreeCount = 0
 	}
-	n := 0
-	for written < len(p.buf) {
-		n, err = p.conn.Write(p.buf[written:])
-		if err != nil {
-			// error while sending the package....
-			err = driver.ErrBadConn
-			break
-		}
-		written += n
-	}
-	if err == nil && p.conn.Flush() != nil {
-		// requests shorter than the bufio.Writer only reach the socket here
-		err = driver.ErrBadConn
-	}
-	if err != nil {
-		p.desynced = true
-	}
+	written, err := p.writeBytesAndFlush(p.buf)
 	p.buf = p.buf[:0]
-	return
+	return written, err
 }
 
 func (p *wireProtocol) suspendBuffer() []byte {
@@ -345,7 +418,7 @@ func (p *wireProtocol) recvPackets(n int) ([]byte, error) {
 			// A dead socket (EOF, reset) must not go back to the pool. A
 			// deadline is left to the callers: cancelAndDrain reuses the wire.
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				p.desynced = true
+				p.desynced.Store(true)
 			}
 			p.debugPrint("\trecvPackets():%v:%v", buf, err)
 			return buf, err
@@ -1235,11 +1308,13 @@ func (p *wireProtocol) getBlobSegments(blobId []byte, transHandle int32) ([]byte
 	}
 
 	suspendBuf := p.suspendBuffer()
+	defer p.resumeBuffer(suspendBuf)
 	blob := []byte{}
-	p.opOpenBlob2(blobId, transHandle)
+	if err := p.opOpenBlob2(blobId, transHandle); err != nil {
+		return nil, err
+	}
 	blobHandle, _, _, err := p.opResponse()
 	if err != nil {
-		p.resumeBuffer(suspendBuf)
 		return nil, err
 	}
 
@@ -1247,24 +1322,23 @@ func (p *wireProtocol) getBlobSegments(blobId []byte, transHandle int32) ([]byte
 	var more_data int32
 	more_data = 1
 	for more_data != 2 {
-		p.opGetSegment(blobHandle)
+		if err = p.opGetSegment(blobHandle); err != nil {
+			return nil, err
+		}
 		more_data, _, rbuf, err = p.opResponse()
 		if err != nil {
 			// A server-reported error (FbError) arrives in a fully parsed frame, so return
 			// it as-is; without this the loop re-issued op_get_segment forever on an error.
-			p.resumeBuffer(suspendBuf)
 			return nil, err
 		}
 		buf := rbuf
 		for len(buf) > 0 {
 			// Each segment is a USHORT length followed by data; validate the length before slicing.
 			if len(buf) < 2 {
-				p.resumeBuffer(suspendBuf)
 				return nil, fmt.Errorf("firebirdsql: BLOB segment header truncated (%d trailing bytes): %w", len(buf), driver.ErrBadConn)
 			}
 			ln := int(bytes_to_uint16(buf[0:2]))
 			if ln+2 > len(buf) {
-				p.resumeBuffer(suspendBuf)
 				return nil, fmt.Errorf("firebirdsql: BLOB segment length %d exceeds response (%d bytes left): %w", ln, len(buf), driver.ErrBadConn)
 			}
 			blob = append(blob, buf[2:ln+2]...)
@@ -1272,14 +1346,15 @@ func (p *wireProtocol) getBlobSegments(blobId []byte, transHandle int32) ([]byte
 		}
 	}
 
-	p.opCloseBlob(blobHandle)
+	if err = p.opCloseBlob(blobHandle); err != nil {
+		return nil, err
+	}
 	if (p.acceptType & ptype_MASK) == ptype_lazy_send {
 		p.lazyResponseCount++
 	} else {
 		_, _, _, err = p.opResponse()
 	}
 
-	p.resumeBuffer(suspendBuf)
 	return blob, err
 }
 
@@ -2266,7 +2341,7 @@ func (p *wireProtocol) opResponseTimeout(d time.Duration) (int32, []byte, []byte
 	defer p.conn.SetDeadline(time.Time{})
 	h, oid, buf, err := p.opResponse()
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		p.desynced = true
+		p.desynced.Store(true)
 	}
 	return h, oid, buf, err
 }
@@ -2551,9 +2626,14 @@ func (p *wireProtocol) opCancelEvents(eventID int32) error {
 
 func (p *wireProtocol) opCancel(kind int) error {
 	p.debugPrint("opCancel")
-	p.packInt(op_cancel)
-	p.packInt(int32(kind))
-	_, err := p.sendPackets()
+	// Out-of-band cancel may run from withCancelWatcher concurrently with a
+	// main-goroutine read (including op_crypt_key_callback writes), so encode on
+	// the stack and serialize through writeBytesAndFlush without touching p.buf,
+	// pendingFree, or lazyResponseCount.
+	var pkt [8]byte
+	binary.BigEndian.PutUint32(pkt[0:4], uint32(op_cancel))
+	binary.BigEndian.PutUint32(pkt[4:8], uint32(kind))
+	_, err := p.writeBytesAndFlush(pkt[:])
 	return err
 }
 

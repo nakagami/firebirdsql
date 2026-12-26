@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"reflect"
 	"time"
 )
@@ -146,7 +147,7 @@ func (fc *firebirdsqlConn) ProtocolVersion() int {
 // with the previous exchange's late response.
 // Unlike driver.ErrBadConn this does not make database/sql retry the statement.
 func (fc *firebirdsqlConn) IsValid() bool {
-	return !fc.wp.desynced
+	return !fc.wp.desynced.Load()
 }
 
 // errConnDesynced is returned instead of writing to a connection whose wire is desynced.
@@ -155,24 +156,38 @@ var errConnDesynced = fmt.Errorf("firebirdsql: connection is out of step with th
 
 // checkWire returns errConnDesynced when the wire is desynced.
 func (fc *firebirdsqlConn) checkWire() error {
-	if fc.wp.desynced {
+	if fc.wp.desynced.Load() {
 		return errConnDesynced
 	}
 	return nil
 }
 
+// beginIfNeeded verifies the wire is synced and begins the lazy transaction if
+// needed, promoting pre-execution wire desyncs to driver.ErrBadConn.
+func (fc *firebirdsqlConn) beginIfNeeded() error {
+	if err := fc.checkWire(); err != nil {
+		return err
+	}
+	if !fc.tx.needBegin {
+		return nil
+	}
+	return fc.wp.preExecErr(fc.tx.begin())
+}
+
 // ============ driver.Conn implementation
 
 func (fc *firebirdsqlConn) begin(isolationLevel int) (driver.Tx, error) {
+	if err := fc.checkWire(); err != nil {
+		return nil, err
+	}
 	tx, err := newFirebirdsqlTx(fc, isolationLevel, false, true)
 	if err != nil {
 		// fc.tx stays as it is. After a server error the connection is still
 		// usable; anything else left the wire in an unknown state.
-		var fbErr *FbError
-		if !errors.As(err, &fbErr) {
-			fc.wp.desynced = true
+		if !isServerError(err) {
+			fc.wp.desynced.Store(true)
 		}
-		return nil, err
+		return nil, fc.wp.preExecErr(err)
 	}
 	tx.prev = fc.tx
 	fc.tx = tx
@@ -196,38 +211,52 @@ func (fc *firebirdsqlConn) Begin() (driver.Tx, error) {
 // idle connections, it shouldn't be necessary for drivers to
 // do their own connection caching.
 func (fc *firebirdsqlConn) Close() (err error) {
-	if fc.wp.desynced {
+	defer func() {
+		closeErr := fc.wp.closeConn()
+		if err == nil {
+			err = closeErr
+		}
+	}()
+	if fc.wp.desynced.Load() {
 		// Rollback/detach would read the abandoned exchange's response (or wait
 		// out abandonReadTimeout each on a silent wire); database/sql runs this
 		// Close in the caller's goroutine. Dropping the socket makes the server
 		// roll back and release the attachment.
 		fc.wp.clearAllInlineBlobCache()
 		fc.wp.dropPendingFree()
-		return fc.wp.conn.Close()
+		return nil
 	}
 	for tx := range fc.transactionSet {
-		tx.Rollback()
+		_ = tx.Rollback()
+		if fc.wp.desynced.Load() {
+			break
+		}
 	}
 
 	fc.wp.clearAllInlineBlobCache()
+	if fc.wp.desynced.Load() {
+		fc.wp.dropPendingFree()
+		return nil
+	}
 
-	err = fc.wp.opDetach()
-	if err != nil {
-		return
+	if err = fc.wp.opDetach(); err != nil {
+		return err
 	}
 	// Teardown read: bounded so pool eviction (database/sql closing a conn flagged
 	// ErrBadConn) cannot hang on a silent wire.
 	_, _, _, err = fc.wp.opResponseTimeout(abandonReadTimeout)
-	fc.wp.conn.Close()
-	return
+	return err
 }
 
 func (fc *firebirdsqlConn) prepare(ctx context.Context, query string) (driver.Stmt, error) {
 	if fc.tx == nil {
 		return nil, driver.ErrBadConn
 	}
+	if err := fc.checkWire(); err != nil {
+		return nil, err
+	}
 	var stmt *firebirdsqlStmt
-	err := fc.wp.withContextDeadline(ctx, func() error {
+	err := fc.wp.withContextDeadlineBadConn(ctx, func() error {
 		if fc.tx.needBegin {
 			if err := fc.tx.begin(); err != nil {
 				return err
@@ -300,7 +329,7 @@ func openFirebirdsqlConn(ctx context.Context, dsn *firebirdDsn, dbOp func(*wireP
 		return err
 	})
 	if err != nil {
-		wp.conn.Close()
+		_ = wp.closeConn()
 		return nil, err
 	}
 	return fc, nil
@@ -374,23 +403,33 @@ func createFirebirdsqlConn(ctx context.Context, dsn *firebirdDsn) (*firebirdsqlC
 }
 
 // withContextDeadline bounds fn, a run of wire round-trips that the server
-// cannot cancel (connect/auth/attach, op_transaction, op_allocate/op_prepare),
-// by ctx: ctx's deadline is mirrored onto the socket and cancelling ctx expires
-// it at once. Without this those reads block until the OS gives up on the
+// cannot cancel (connect/auth/attach, op_transaction, op_allocate/op_prepare,
+// commit), by ctx: ctx's deadline is mirrored onto the socket and cancelling ctx
+// expires it at once. Without this those reads block until the OS gives up on the
 // socket, which is never when the peer keeps the TCP connection open but stops
 // answering.
 //
-// If ctx ends while fn is on the wire the exchange is left half done, so the
-// error wraps driver.ErrBadConn and database/sql discards the connection. The
-// watcher is joined before the deadline is cleared, so a late cancellation
-// cannot leave an expired deadline on a pooled connection.
+// Socket write/read errors already mark the wire desynced in writeBytesAndFlush
+// and recvPackets; os.ErrDeadlineExceeded marks it desynced here because the
+// exchange was interrupted mid-flight. Local non-wire errors (such as charset
+// encoding failures before any packet is sent) and complete server *FbError
+// replies leave the wire valid. The watcher is joined before the deadline is
+// cleared, so a late cancellation cannot leave an expired deadline on a pooled
+// connection.
 func (p *wireProtocol) withContextDeadline(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if ctx.Done() == nil {
 		// Context can never be canceled; skip the watcher goroutine entirely.
-		return fn()
+		err := fn()
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				p.desynced.Store(true)
+			}
+			return wrapContextErr(ctx, err)
+		}
+		return nil
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		p.conn.SetDeadline(dl)
@@ -405,15 +444,23 @@ func (p *wireProtocol) withContextDeadline(ctx context.Context, fn func() error)
 		}
 		close(watcherDone)
 	}()
+	defer func() {
+		close(stop)
+		<-watcherDone
+		p.conn.SetDeadline(time.Time{})
+	}()
 	err := fn()
-	close(stop)
-	<-watcherDone
-	p.conn.SetDeadline(time.Time{})
 	if err != nil {
-		if cerr := contextErrOrDeadlineExceeded(ctx); cerr != nil {
-			p.desynced = true
-			return fmt.Errorf("%w: %w", cerr, driver.ErrBadConn)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			p.desynced.Store(true)
 		}
+		return wrapContextErr(ctx, err)
 	}
-	return err
+	return nil
+}
+
+// withContextDeadlineBadConn is withContextDeadline for pre-execution paths
+// where any wire desync promotes the error to wrap driver.ErrBadConn.
+func (p *wireProtocol) withContextDeadlineBadConn(ctx context.Context, fn func() error) error {
+	return p.preExecErr(p.withContextDeadline(ctx, fn))
 }
