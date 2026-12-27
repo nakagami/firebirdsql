@@ -233,9 +233,9 @@ func TestPingCancelledMidFlightEvictsConn(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Ping did not return within 3s of cancellation")
 	}
-	if !fc.wp.desynced || fc.IsValid() {
+	if !fc.wp.desynced.Load() || fc.IsValid() {
 		t.Fatalf("connection must be marked desynced after a cancelled Ping: desynced=%v IsValid=%v",
-			fc.wp.desynced, fc.IsValid())
+			fc.wp.desynced.Load(), fc.IsValid())
 	}
 }
 

@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 )
@@ -69,6 +70,15 @@ func (rows *firebirdsqlRows) Columns() []string {
 }
 
 func (rows *firebirdsqlRows) Close() error {
+	isAutocommit := rows.stmt.fc.tx != nil && rows.stmt.fc.tx.isAutocommit
+	if rows.badConn && (isAutocommit || rows.stmt.fc.wp.desynced.Load()) {
+		// In autocommit mode or when the wire is already desynced, evict
+		// directly without sending op_free_statement or commitRetaining
+		// (which would commit a cancelled autocommit RETURNING / EXECUTE
+		// PROCEDURE or stall on an abandoned fetch stream).
+		rows.stmt.fc.wp.desynced.Store(true)
+		return driver.ErrBadConn
+	}
 	var err error
 	if rows.closeStmtOnClose {
 		err = rows.stmt.Close()
@@ -76,10 +86,7 @@ func (rows *firebirdsqlRows) Close() error {
 		err = rows.stmt.closeCursor()
 	}
 	// database/sql drives connection eviction off *this* return value (Rows.close passes
-	// rowsi.Close()'s result to releaseConn -> putConn), not off Next's error. So when a fetch
-	// was abandoned mid-stream under an expired context the wire is desynced — return
-	// ErrBadConn here so the poisoned conn is evicted, not pooled (otherwise the next query
-	// reads leftover fetch bytes where it expects op_response -> "Error op_response:N").
+	// rowsi.Close()'s result to releaseConn -> putConn), not off Next's error.
 	if rows.badConn {
 		return driver.ErrBadConn
 	}
@@ -113,7 +120,27 @@ func (rows *firebirdsqlRows) materializeArray(x xSQLVAR, v driver.Value) (driver
 	return ArrayValue{Meta: x.arrayMeta, Elements: elements}, nil
 }
 
-func (rows *firebirdsqlRows) Next(dest []driver.Value) (err error) {
+// settleErr marks the rows and underlying wire bad whenever a fetch or column
+// read (BLOB segments or array slice) failed in a way that may leave unread
+// bytes on the wire — including os.ErrDeadlineExceeded, which recvPackets
+// leaves to callers. Complete server *FbError replies and local decode/metadata
+// errors on a synced wire leave the connection valid.
+func (rows *firebirdsqlRows) settleErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, driver.ErrBadConn) ||
+		(!isServerError(err) && contextErrOrDeadlineExceeded(rows.ctx) != nil) {
+		rows.stmt.fc.wp.desynced.Store(true)
+	}
+	if rows.stmt.fc.wp.desynced.Load() {
+		rows.badConn = true
+	}
+	return wrapContextErr(rows.ctx, err)
+}
+
+func (rows *firebirdsqlRows) Next(dest []driver.Value) error {
 	// contextErrOrDeadlineExceeded folds in the timer-starvation fallback: it returns the
 	// context error, or DeadlineExceeded when the wall clock has passed ctx.Deadline() even
 	// though ctx.Err() is still nil (Go's sysmon delayed by a CPU-bound Firebird query). We
@@ -129,22 +156,16 @@ func (rows *firebirdsqlRows) Next(dest []driver.Value) (err error) {
 		if rows.result != nil {
 			for i, v := range rows.result {
 				if rows.stmt.resultXsqlda[i].sqltype == SQL_TYPE_ARRAY && v != nil {
+					var err error
 					dest[i], err = rows.materializeArray(rows.stmt.resultXsqlda[i], v)
 					if err != nil {
-						if errors.Is(err, driver.ErrBadConn) {
-							rows.badConn = true
-						}
-						return
+						return rows.settleErr(err)
 					}
 				} else if rows.stmt.resultXsqlda[i].sqltype == SQL_TYPE_BLOB && v != nil {
 					blobId := v.([]byte)
-					var blob []byte
-					blob, err = rows.stmt.fc.wp.getBlobSegments(blobId, rows.stmt.fc.tx.transHandle)
+					blob, err := rows.stmt.fc.wp.getBlobSegments(blobId, rows.stmt.fc.tx.transHandle)
 					if err != nil {
-						if errors.Is(err, driver.ErrBadConn) {
-							rows.badConn = true
-						}
-						return
+						return rows.settleErr(err)
 					}
 					dest[i] = blob
 				} else {
@@ -152,11 +173,9 @@ func (rows *firebirdsqlRows) Next(dest []driver.Value) (err error) {
 				}
 			}
 			rows.result = nil
-		} else {
-			err = io.EOF
+			return nil
 		}
-
-		return
+		return io.EOF
 	}
 
 	if rows.currentChunk != nil {
@@ -179,7 +198,7 @@ func (rows *firebirdsqlRows) Next(dest []driver.Value) (err error) {
 		// watcher is joined inside withCancelWatcher before control returns, so it
 		// can never overlap a later main-goroutine wire write (e.g. the stray
 		// op_cancel at the top of the next Next() call).
-		err = rows.stmt.fc.wp.opFetch(rows.stmt.stmtHandle, rows.stmt.blr)
+		err := rows.stmt.fc.wp.opFetch(rows.stmt.stmtHandle, rows.stmt.blr)
 		if err == nil {
 			err = rows.stmt.withCancelWatcher(rows.ctx, func() error {
 				var e error
@@ -189,56 +208,28 @@ func (rows *firebirdsqlRows) Next(dest []driver.Value) (err error) {
 		}
 
 		if err != nil {
-			// A ctx-deadline abandon (incl. the OS-deadline fallback firing while
-			// ctx.Err() is still nil) leaves the fetch response bytes pending on the
-			// wire — the conn is desynced. Mark it bad so Close() evicts it rather than
-			// pooling a conn the next query would read misaligned ("Error op_response:N").
-			// A genuine server/wire error keeps the wire synced, so it stays reusable.
-			if cerr := contextErrOrDeadlineExceeded(rows.ctx); cerr != nil {
-				rows.badConn = true // fetch abandoned mid-stream: wire desynced
-				return cerr
-			}
-			// The fetch decode (readRow, opFetchResponse, getBlobSegments) tags a
-			// malformed-length/count error with driver.ErrBadConn because it aborts
-			// mid-stream with bytes left on the wire. Close() evicts off rows.badConn,
-			// not this return value, so propagate the signal here or the desynced conn
-			// gets pooled.
-			if errors.Is(err, driver.ErrBadConn) {
-				rows.badConn = true
-			}
-			return
+			return rows.settleErr(err)
 		}
 		rows.currentChunkIdx = 0
 	}
 
 	if rows.currentChunkIdx >= len(rows.currentChunk) {
-		err = io.EOF
-		return
+		return io.EOF
 	}
 	row := rows.currentChunk[rows.currentChunkIdx]
 	for i, v := range row {
 		x := rows.stmt.resultXsqlda[i]
 		if x.sqltype == SQL_TYPE_ARRAY && v != nil {
+			var err error
 			dest[i], err = rows.materializeArray(x, v)
 			if err != nil {
-				// materializeArray tags wire-level failures with
-				// driver.ErrBadConn; Close() evicts off rows.badConn.
-				if errors.Is(err, driver.ErrBadConn) {
-					rows.badConn = true
-				}
-				return
+				return rows.settleErr(err)
 			}
 		} else if x.sqltype == SQL_TYPE_BLOB && v != nil {
 			blobId := v.([]byte)
-			var blob []byte
-			blob, err = rows.stmt.fc.wp.getBlobSegments(blobId, rows.stmt.fc.tx.transHandle)
+			blob, err := rows.stmt.fc.wp.getBlobSegments(blobId, rows.stmt.fc.tx.transHandle)
 			if err != nil {
-				// Same as the fetch branch above: getBlobSegments tags its error with
-				// driver.ErrBadConn, and Close() only evicts when rows.badConn is set here.
-				if errors.Is(err, driver.ErrBadConn) {
-					rows.badConn = true
-				}
-				return
+				return rows.settleErr(err)
 			}
 			if x.sqlsubtype == 1 {
 				charset := rows.stmt.fc.wp.charset
@@ -250,13 +241,12 @@ func (rows *firebirdsqlRows) Next(dest []driver.Value) (err error) {
 			} else {
 				dest[i] = blob
 			}
-
 		} else {
 			dest[i] = v
 		}
 	}
 
-	return
+	return nil
 }
 
 func (rows *firebirdsqlRows) ColumnTypeDatabaseTypeName(index int) string {

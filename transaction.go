@@ -25,7 +25,6 @@ package firebirdsql
 
 import (
 	"context"
-	"errors"
 )
 
 type firebirdsqlTx struct {
@@ -136,7 +135,8 @@ func (tx *firebirdsqlTx) begin() (err error) {
 //
 // The teardown caller (freeStatement) passes nil and keeps the fixed
 // abandonReadTimeout bound, so a silent wire cannot hang rows.Close/stmt.Close.
-func (tx *firebirdsqlTx) commitRetaining(ctx context.Context) (err error) {
+func (tx *firebirdsqlTx) commitRetaining(ctx context.Context) error {
+	var err error
 	if ctx != nil && ctx.Err() == nil {
 		err = tx.fc.wp.withContextDeadline(ctx, func() error {
 			if err := tx.fc.wp.opCommitRetaining(tx.transHandle); err != nil {
@@ -146,61 +146,78 @@ func (tx *firebirdsqlTx) commitRetaining(ctx context.Context) (err error) {
 			return err
 		})
 	} else {
-		err = tx.fc.wp.opCommitRetaining(tx.transHandle)
-		if err != nil {
-			return
+		if err = tx.fc.wp.opCommitRetaining(tx.transHandle); err == nil {
+			_, _, _, err = tx.fc.wp.opResponseTimeout(abandonReadTimeout)
 		}
-		_, _, _, err = tx.fc.wp.opResponseTimeout(abandonReadTimeout)
+	}
+	if err != nil {
+		// Never return a connection carrying uncommitted autocommit work to the pool
+		// (or let defer stmt.Close silently commit it after returning an error).
+		tx.fc.wp.desynced.Store(true)
 	}
 	tx.fc.wp.clearInlineBlobCache(tx.transHandle)
 	tx.isAutocommit = tx.fc.isAutocommit
-	return
+	return err
 }
 
-// Commit is bounded by the BeginTx context: if it ends before the server answers,
-// Commit returns the context error wrapped with driver.ErrBadConn and the
-// connection is discarded. As with any connection lost mid-commit, the outcome of
-// the commit on the server is then unknown.
-func (tx *firebirdsqlTx) Commit() (err error) {
+// Commit is bounded by the BeginTx context: if it ends or the connection drops
+// before the server answers, the wire is marked desynced so IsValid discards
+// the connection without returning driver.ErrBadConn. As with any connection
+// lost mid-commit, the outcome of the commit on the server is then unknown.
+func (tx *firebirdsqlTx) Commit() error {
 	ctx := tx.ctx
 	tx.ctx = nil
+	if err := tx.fc.checkWire(); err != nil {
+		tx.fc.wp.clearInlineBlobCache(tx.transHandle)
+		tx.end()
+		return err
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	err = tx.fc.wp.withContextDeadline(ctx, func() error {
+	err := tx.fc.wp.withContextDeadline(ctx, func() error {
 		if err := tx.fc.wp.opCommit(tx.transHandle); err != nil {
 			return err
 		}
 		_, _, _, err := tx.fc.wp.opResponse()
 		return err
 	})
-	var fbErr *FbError
-	if errors.As(err, &fbErr) && !tx.fc.wp.desynced {
-		// The server refused the commit, so the transaction is still active
-		// there and database/sql will not roll it back after a failed Commit.
-		if tx.fc.wp.opRollback(tx.transHandle) == nil {
-			tx.fc.wp.opResponseTimeout(abandonReadTimeout)
-		}
+	if err != nil {
+		// If the wire is still usable (server refused the commit, or ctx ended
+		// just before op_commit was sent), Rollback rolls the transaction back
+		// because database/sql will not do so after a failed Commit. On a
+		// desynced wire, Rollback only clears local state and ends tx.
+		_ = tx.Rollback()
+		return err
 	}
 	tx.fc.wp.clearInlineBlobCache(tx.transHandle)
 	tx.end()
-	return
+	return nil
 }
 
 // Rollback keeps its fixed teardown bound instead of the BeginTx context:
 // database/sql rolls back precisely when that context has ended.
 func (tx *firebirdsqlTx) Rollback() (err error) {
 	tx.ctx = nil
-	err = tx.fc.wp.opRollback(tx.transHandle)
-	if err != nil {
+	defer func() {
+		if err != nil {
+			// Never return an attachment with an active transaction whose
+			// rollback failed back to the pool.
+			tx.fc.wp.desynced.Store(true)
+		}
+		tx.fc.wp.clearInlineBlobCache(tx.transHandle)
+		tx.end()
+	}()
+	if err = tx.fc.checkWire(); err != nil {
+		return err
+	}
+	if err = tx.fc.wp.opRollback(tx.transHandle); err != nil {
 		return err
 	}
 	// Teardown read: bounded so connection.Close()'s rollback loop cannot hang on a silent
 	// wire before it ever reaches opDetach.
 	_, _, _, err = tx.fc.wp.opResponseTimeout(abandonReadTimeout)
-	tx.fc.wp.clearInlineBlobCache(tx.transHandle)
-	tx.end()
-	return
+	return err
 }
 
 // end is called once the transaction is finished on the server. The handle is

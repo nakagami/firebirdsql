@@ -93,7 +93,7 @@ func TestHandleErrorLazyPrepare(t *testing.T) {
 			_, err = tx.Prepare("select id from sample")
 			require.NotErrorIs(t, err, driver.ErrBadConn)
 			requireGDSError(t, err, int(tc.allocate))
-			require.False(t, failed.wp.desynced, "a complete error reply leaves the wire in sync")
+			require.False(t, failed.wp.desynced.Load(), "a complete error reply leaves the wire in sync")
 			require.NoError(t, tx.Rollback())
 			require.Zero(t, db.Stats().OpenConnections)
 			require.NoError(t, db.Ping())

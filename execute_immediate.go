@@ -35,13 +35,11 @@ func (fc *firebirdsqlConn) ExecImmediate(ctx context.Context, sql string) error 
 	if fc == nil || fc.wp == nil || fc.tx == nil {
 		return driver.ErrBadConn
 	}
-	if fc.tx.needBegin {
-		if err := fc.tx.begin(); err != nil {
-			return err
-		}
+	if err := fc.beginIfNeeded(); err != nil {
+		return err
 	}
 	if err := fc.wp.opExecuteImmediate(fc.tx.transHandle, sql); err != nil {
-		return err
+		return fc.wp.preExecErr(err)
 	}
 
 	// Borrow cancel/deadline helpers from a transient statement handle wrapper.
@@ -52,7 +50,17 @@ func (fc *firebirdsqlConn) ExecImmediate(ctx context.Context, sql string) error 
 		return e
 	})
 	if err != nil {
-		return err
+		// Unlike stmt.exec, do not call cancelAndDrain on os.ErrDeadlineExceeded:
+		// withCancelWatcher already sent op_cancel, so a silent server would
+		// otherwise stall for another abandonReadTimeout (10s) on top of the
+		// enforceDeadline margin.
+		return fc.wp.settleWireRead(ctx, err)
+	}
+	if cerr := contextErrOrDeadlineExceeded(ctx); cerr != nil {
+		if fc.tx.isAutocommit {
+			fc.wp.desynced.Store(true)
+		}
+		return cerr
 	}
 	if fc.tx.isAutocommit {
 		if cerr := fc.tx.commitRetaining(ctx); cerr != nil {

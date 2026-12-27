@@ -25,7 +25,6 @@ package firebirdsql
 
 import (
 	"database/sql/driver"
-	"errors"
 	"fmt"
 )
 
@@ -71,9 +70,8 @@ func (p *wireProtocol) receiveTwoResponses() error {
 	var first error
 	for i := 0; i < 2; i++ {
 		_, _, _, err := p.opResponse()
-		var fbErr *FbError
-		if err != nil && !errors.As(err, &fbErr) {
-			p.desynced = true
+		if err != nil && !isServerError(err) {
+			p.desynced.Store(true)
 			return err
 		}
 		if first == nil {

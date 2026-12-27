@@ -58,7 +58,7 @@ func (fc *firebirdsqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (
 		return nil, err
 	}
 	var tx driver.Tx
-	err = fc.wp.withContextDeadline(ctx, func() error {
+	err = fc.wp.withContextDeadlineBadConn(ctx, func() error {
 		var err error
 		tx, err = fc.begin(isolationLevel)
 		return err
@@ -113,7 +113,10 @@ func (fc *firebirdsqlConn) Ping(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := fc.wp.withContextDeadline(ctx, func() error {
+	if err := fc.checkWire(); err != nil {
+		return fmt.Errorf("ping failed: %w", err)
+	}
+	err := fc.wp.withContextDeadlineBadConn(ctx, func() error {
 		if err := fc.wp.opInfoDatabase(pingInfoItems); err != nil {
 			return fmt.Errorf("op_info_database failed: %w", err)
 		}
@@ -125,7 +128,7 @@ func (fc *firebirdsqlConn) Ping(ctx context.Context) error {
 	}
 	// A failed ping always discards the connection; desynced makes Close drop
 	// the socket instead of waiting out rollback and detach on a dead wire.
-	fc.wp.desynced = true
+	fc.wp.desynced.Store(true)
 	if errors.Is(err, driver.ErrBadConn) {
 		return fmt.Errorf("ping failed: %w", err)
 	}

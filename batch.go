@@ -99,23 +99,25 @@ type PreparedBatch struct {
 // PrepareBatch prepares sql for batch DML (INSERT/UPDATE/DELETE with parameters).
 // Requires negotiated wire protocol >= 16.
 func (fc *firebirdsqlConn) PrepareBatch(ctx context.Context, sql string, opts BatchOptions) (*PreparedBatch, error) {
-	if fc == nil || fc.wp == nil {
+	if fc == nil || fc.wp == nil || fc.tx == nil {
 		return nil, driver.ErrBadConn
+	}
+	if err := fc.checkWire(); err != nil {
+		return nil, err
 	}
 	if fc.wp.protocolVersion < PROTOCOL_VERSION16 {
 		return nil, fmt.Errorf("firebirdsql: batch requires wire protocol 16+, got %d", fc.wp.protocolVersion)
 	}
-	if fc.tx.needBegin {
-		if err := fc.tx.begin(); err != nil {
-			return nil, err
-		}
+	if err := fc.beginIfNeeded(); err != nil {
+		return nil, err
 	}
 	stmt, err := newFirebirdsqlStmt(fc, sql)
 	if err != nil {
-		return nil, err
+		return nil, fc.wp.preExecErr(err)
 	}
 	xs, err := fc.wp._fetchBindXsqlda(stmt.stmtHandle)
 	if err != nil {
+		err = fc.wp.preExecErr(err)
 		_ = stmt.Close()
 		return nil, err
 	}
@@ -265,13 +267,13 @@ func (b *PreparedBatch) Flush(ctx context.Context) error {
 		return err
 	}
 	if err := b.ensureCreated(); err != nil {
-		return err
+		return b.fc.wp.preExecErr(err)
 	}
 	rows := b.encodedRows
 	b.encodedRows = nil
 	b.pendingBytes = 0
 	_ = ctx
-	return b.fc.wp.opBatchMsg(b.stmt.stmtHandle, rows)
+	return b.fc.wp.preExecErr(b.fc.wp.opBatchMsg(b.stmt.stmtHandle, rows))
 }
 
 // Exec flushes remaining rows, executes the batch, and releases the server batch.
@@ -290,26 +292,28 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return nil, err
 	}
 	if b.fc.tx.needBegin { // a failed Exec rolled the transaction back
-		if err := b.fc.wp.withContextDeadline(ctx, b.fc.tx.begin); err != nil {
+		if err := b.fc.wp.withContextDeadlineBadConn(ctx, b.fc.tx.begin); err != nil {
 			return nil, err
 		}
 	}
 	if err := b.fc.wp.opBatchExec(b.stmt.stmtHandle, b.fc.tx.transHandle); err != nil {
-		return nil, err
+		return nil, b.fc.wp.preExecErr(err)
 	}
 
 	var completion *batchCompletion
-	defer b.stmt.enforceDeadline(ctx)()
+	clearDeadline := b.stmt.enforceDeadline(ctx)
 	err := b.stmt.withCancelWatcher(ctx, func() error {
 		var e error
 		completion, e = b.fc.wp.opBatchCompletion()
 		return e
 	})
+	clearDeadline()
 	if err != nil {
+		err = b.fc.wp.settleWireRead(ctx, err)
 		b.releaseBeforeFree()
 		// The rows before the failed one are stored: do not let Close commit them.
 		if b.fc.tx.isAutocommit && b.fc.checkWire() == nil {
-			b.rollback()
+			_ = b.fc.tx.Rollback()
 		}
 		return nil, err
 	}
@@ -345,7 +349,7 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 
 	if b.fc.tx.isAutocommit {
 		if batchErr != nil {
-			b.rollback()
+			_ = b.fc.tx.Rollback()
 		} else if cerr := b.fc.tx.commitRetaining(ctx); cerr != nil {
 			return res, cerr
 		}
@@ -355,14 +359,6 @@ func (b *PreparedBatch) Exec(ctx context.Context) (*BatchResult, error) {
 		return res, batchErr
 	}
 	return res, nil
-}
-
-// rollback undoes a failed batch in autocommit mode. If it fails, the state of the
-// transaction is unknown, and the connection must not be used again.
-func (b *PreparedBatch) rollback() {
-	if err := b.fc.tx.Rollback(); err != nil {
-		b.fc.wp.desynced = true
-	}
 }
 
 // Cancel clears local queue and releases the server batch (op_batch_rls).
@@ -390,15 +386,18 @@ func (b *PreparedBatch) Close() error {
 	if b == nil || b.closed {
 		return nil
 	}
-	_ = b.Cancel(context.Background())
+	cancelErr := b.Cancel(context.Background())
 	b.closed = true
-	if b.stmt != nil {
-		b.stmt.activeBatch = nil
-		err := b.stmt.Close()
-		b.stmt = nil
-		return err
+	if b.stmt == nil {
+		return cancelErr
 	}
-	return nil
+	b.stmt.activeBatch = nil
+	closeErr := b.stmt.Close()
+	b.stmt = nil
+	if cancelErr != nil && (closeErr == nil || errors.Is(closeErr, errConnDesynced)) {
+		return cancelErr
+	}
+	return closeErr
 }
 
 func (b *PreparedBatch) releaseBeforeFree() {
