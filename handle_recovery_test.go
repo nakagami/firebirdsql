@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"net"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -113,4 +117,112 @@ func TestHandleErrorIgnoresWarningsAndOrdinaryErrors(t *testing.T) {
 	_, _, _, err = fc.wp.opResponse()
 	require.NoError(t, err)
 	require.True(t, fc.IsValid())
+}
+
+// The caller never gets a statement whose prepare failed, so it is dropped, also
+// after an error found on the client. It never ran, so nothing is committed.
+func TestFailedPrepareDropsStatementWithoutCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply func(f *acceptFrame)
+	}{
+		{"server error", func(f *acceptFrame) { f.opResponseFrame(0, nil, isc_arg_gds, ISCDsqlError) }},
+		{"malformed description", func(f *acceptFrame) {
+			f.opResponseFrame(0, []byte{isc_info_sql_select, isc_info_sql_describe_vars, 0, 0})
+		}},
+	} {
+		for _, acceptType := range []int32{0, ptype_lazy_send} {
+			t.Run(fmt.Sprintf("%s/accept type %d", tc.name, acceptType), func(t *testing.T) {
+				var f acceptFrame
+				f.opResponseFrame(42, nil) // allocate
+				tc.reply(&f)               // prepare
+				f.opResponseFrame(0, nil)  // drop
+				f.opResponseFrame(7, nil)  // the next request
+				fc, log := batchTestConn(f.bytes())
+				fc.wp.acceptType = acceptType
+				_, err := fc.Prepare("select 1 from t")
+				require.Error(t, err)
+				require.True(t, log.sent(op_free_statement), "statement left on the server")
+				require.False(t, log.sent(op_commit_retaining), "a failed prepare committed")
+				require.True(t, fc.IsValid())
+				h, _, _, err := fc.wp.opResponse()
+				require.NoError(t, err)
+				require.EqualValues(t, 7, h, "the next request read the reply to the drop")
+			})
+		}
+	}
+}
+
+// When the allocate fails and the prepare reply never arrives, that reply is still
+// owed: the wire must be marked, or the next request would read it as its own.
+func TestAllocateErrorKeepsLostPrepareReply(t *testing.T) {
+	client, server := net.Pipe()
+	var f acceptFrame
+	f.opResponseFrame(0, nil, isc_arg_gds, ISCTooManyHandles)
+	done := make(chan struct{})
+	defer func() { server.Close(); <-done }()
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		_, _ = server.Read(buf) // allocate
+		_, _ = server.Read(buf) // prepare
+		_, _ = server.Write(f.bytes())
+	}()
+	fc := newTestConn(t, client)
+	fc.wp.acceptType = ptype_lazy_send
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := fc.prepare(ctx, "select 1 from t")
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.ErrorIs(t, fc.checkWire(), driver.ErrBadConn)
+}
+
+// An allocate reply that can't be parsed leaves the prepare reply unread.
+func TestMalformedAllocateReplyRetiresConnection(t *testing.T) {
+	for _, acceptType := range []int32{0, ptype_lazy_send} {
+		var f acceptFrame
+		f.int32(op_accept) // not a response
+		f.opResponseFrame(0, nil)
+		fc, _ := batchTestConn(f.bytes())
+		fc.wp.acceptType = acceptType
+		_, err := fc.Prepare("select 1 from t")
+		require.Error(t, err)
+		require.False(t, fc.IsValid(), "accept type %d", acceptType)
+	}
+}
+
+// Without lazy send the drop waits for its reply, but not forever.
+func TestFailedPrepareDropIsBounded(t *testing.T) {
+	defer func(orig time.Duration) { abandonReadTimeout = orig }(abandonReadTimeout)
+	abandonReadTimeout = 100 * time.Millisecond
+	var f acceptFrame
+	f.opResponseFrame(42, nil)                           // allocate
+	f.opResponseFrame(0, nil, isc_arg_gds, ISCDsqlError) // prepare
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	defer func() { client.Close(); server.Close(); <-done }()
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		_, _ = server.Read(buf) // allocate
+		_, _ = server.Write(f.bytes())
+		for { // then read on without answering
+			if _, err := server.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	fc := newTestConn(t, client)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := fc.Prepare("select 1 from t")
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		requireGDSError(t, err, ISCDsqlError)
+		require.False(t, fc.IsValid())
+	case <-time.After(5 * time.Second):
+		t.Fatal("prepare still waits for the reply to the drop")
+	}
 }

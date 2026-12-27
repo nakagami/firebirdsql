@@ -98,6 +98,28 @@ func TestPrepareErrorFreesStatement(t *testing.T) {
 	}
 }
 
+// The array metadata of a non-ASCII table name can't be looked up over WIN1252. That
+// error comes from the client, not the server, and must free the statement as well:
+// left open, it would also block DDL on the table.
+func TestArrayMetadataErrorFreesStatement(t *testing.T) {
+	_, dsn, _ := createTestDatabaseWithDDL(t, "arrmeta_", `CREATE TABLE "Ärger" (A INTEGER [1:3])`)
+	db := openTestDatabase(t, dsn+"?charset=WIN1252")
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	fail := func() {
+		_, err := conn.PrepareContext(ctx, `SELECT * FROM "Ärger"`)
+		require.ErrorContains(t, err, "array metadata lookup failed")
+	}
+	fail()
+	before := allocateHandle(t, conn)
+	for i := 0; i < 10; i++ {
+		fail()
+	}
+	require.Equal(t, before, allocateHandle(t, conn), "failed prepares left statements on the server")
+}
+
 // A connection that ran out of handles fails every later prepare, so the pool
 // must drop it. The failed write is not retried on the new connection.
 func TestHandleExhaustionRetiresConnection(t *testing.T) {
