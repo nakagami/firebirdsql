@@ -835,6 +835,27 @@ func (p *wireProtocol) opAttachResponse() (int32, error) {
 // it can't use the plugin the server selected.
 var errLoginRefused = errors.New(errmsgs(ISCLogin))
 
+var (
+	errUnsolicitedWireCompress         = errors.New("firebirdsql: server enabled wire compression without client request")
+	errWireCompressUnsupportedProtocol = errors.New("firebirdsql: server enabled wire compression on wire protocol below 13")
+)
+
+func wireCompressRequested(options map[string]string) bool {
+	return convertToBool(options["wire_compress"], false)
+}
+
+// wireCompressCheck validates a server-set pflag_compress bit against the
+// client's wire_compress request and the negotiated wire protocol version.
+func wireCompressCheck(requested bool, protocolVersion int32) error {
+	if !requested {
+		return errUnsolicitedWireCompress
+	}
+	if protocolVersion < PROTOCOL_VERSION13 {
+		return errWireCompressUnsupportedProtocol
+	}
+	return nil
+}
+
 func (p *wireProtocol) _parse_connect_response(user string, password string, options map[string]string, clientPublic *big.Int, clientSecret *big.Int) (err error) {
 	p.debugPrint("_parse_connect_response")
 
@@ -864,6 +885,10 @@ func (p *wireProtocol) _parse_connect_response(user string, password string, opt
 		}
 		return
 	}
+	if opcode != op_accept && opcode != op_cond_accept && opcode != op_accept_data {
+		err = errors.New("_parse_connect_response() protocol error")
+		return
+	}
 
 	if b, err = p.recvPackets(12); err != nil {
 		return
@@ -885,6 +910,15 @@ func (p *wireProtocol) _parse_connect_response(user string, password string, opt
 	// compression is switched on once the whole packet has been read.
 	compress := (p.acceptType & pflag_compress) != 0
 	p.acceptType = p.acceptType & ptype_MASK
+	if compress {
+		// Firebird echoes whatever pflag_compress bit the chosen protocol
+		// record carried; this driver only advertises it on protocol 13+ when
+		// wire_compress=true. Refuse any unexpected flag before sending auth
+		// continuation or attach packets.
+		if err = wireCompressCheck(wireCompressRequested(options), p.protocolVersion); err != nil {
+			return
+		}
+	}
 
 	mode, err := parseWireCryptMode(options["wire_crypt"])
 	if err != nil {
@@ -1000,9 +1034,6 @@ func (p *wireProtocol) _parse_connect_response(user string, password string, opt
 			}
 			enc_plugin, nonce = p._guess_wire_crypt(buf, clientPlugins)
 		}
-	} else if opcode != op_accept {
-		err = errors.New("_parse_connect_response() protocol error")
-		return
 	}
 	if compress && opcode == op_accept {
 		p.conn.enableCompression()
@@ -1400,8 +1431,7 @@ func (p *wireProtocol) opConnect(dbName string, user string, password string, op
 	// Advertise wire-crypt willingness for any non-disabled policy; required is
 	// enforced later in _parse_connect_response.
 	wire_crypt := mode != wireCryptDisabled
-	wire_compress := false
-	wire_compress, _ = strconv.ParseBool(options["wire_compress"]) // errors default to false
+	wire_compress := wireCompressRequested(options)
 
 	protocols := advertisedProtocols(wire_compress)
 	p.packInt(op_connect)

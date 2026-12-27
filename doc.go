@@ -116,6 +116,22 @@ own WireCrypt / WireCryptPlugin settings:
 	                  preference; omit a cipher to refuse it — e.g.
 	                  "ChaCha64,ChaCha" rejects the weak RC4/Arc4 cipher.
 
+Wire compression is controlled by a single boolean parameter:
+
+	wire_compress     false | true (default false). Asks the server to
+	                  zlib-compress the wire protocol (Firebird 3.0+, protocol
+	                  13+). Compression sits under wire encryption (deflated,
+	                  then encrypted), so wire_crypt still applies. Firebird
+	                  grants compression whenever asked regardless of its own
+	                  WireCompression setting; an unsolicited flag (or one on
+	                  protocol < 13) is refused before any auth continuation or
+	                  attach request is sent (it cannot protect what op_connect
+	                  already carried). Leave it off where an attacker can get
+	                  chosen data onto the same connection as secrets
+	                  (CRIME-style length side channel). Each compressed
+	                  connection holds a zlib deflater at the default level (up
+	                  to ~1 MiB depending on Go version).
+
 What the driver sends to log in depends on the wire protocol and the plugin the
 server picks. At protocol 13+ (Firebird 3.0+) that's an SRP proof, or the DES
 crypt(password) hash with Legacy_Auth. Below 13 (Firebird 2.5) it's the same hash
