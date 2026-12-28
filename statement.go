@@ -88,6 +88,28 @@ func (stmt *firebirdsqlStmt) Close() error {
 	return stmt.freeStatement(DSQL_drop)
 }
 
+// dropUnexecuted frees a statement whose prepare failed: the caller never sees it,
+// and the server refuses new statements once a connection holds 65000 handles.
+// Unlike Close it doesn't commit, because the statement never ran.
+func (stmt *firebirdsqlStmt) dropUnexecuted() {
+	wp := stmt.fc.wp
+	if stmt.stmtHandle == -1 || stmt.fc.checkWire() != nil {
+		return
+	}
+	if err := wp.opFreeStatement(stmt.stmtHandle, DSQL_drop); err != nil {
+		return
+	}
+	stmt.stmtHandle = -1
+	if wp.acceptType&ptype_MASK == ptype_lazy_send {
+		wp.lazyResponseCount++
+		return
+	}
+	// Teardown read: bounded, as in freeStatement.
+	if _, _, _, err := wp.opResponseTimeout(abandonReadTimeout); err != nil && !isServerError(err) {
+		wp.desynced.Store(true)
+	}
+}
+
 func (stmt *firebirdsqlStmt) closeCursor() error {
 	if stmt.stmtHandle == -1 {
 		return nil
@@ -443,7 +465,10 @@ func newFirebirdsqlStmt(fc *firebirdsqlConn, query string) (stmt *firebirdsqlStm
 	} else {
 		stmt.stmtHandle, _, _, err = stmt.fc.wp.opResponse()
 		if err != nil {
-			return
+			if !isServerError(err) {
+				stmt.fc.wp.desynced.Store(true)
+			}
+			return nil, err
 		}
 	}
 
@@ -452,18 +477,35 @@ func newFirebirdsqlStmt(fc *firebirdsqlConn, query string) (stmt *firebirdsqlStm
 		return nil, err
 	}
 
+	var allocErr error
 	if (stmt.fc.wp.acceptType&ptype_MASK) == ptype_lazy_send && stmt.fc.wp.lazyResponseCount > 0 {
 		stmt.fc.wp.lazyResponseCount--
-		stmt.stmtHandle, _, _, _ = stmt.fc.wp.opResponse()
+		stmt.stmtHandle, _, _, allocErr = stmt.fc.wp.opResponse()
+	}
+
+	if allocErr != nil && !isServerError(allocErr) {
+		// the wire is broken, so the prepare reply can't be read
+		stmt.fc.wp.desynced.Store(true)
+		return nil, allocErr
 	}
 
 	_, _, buf, err := stmt.fc.wp.opResponse()
+	if err != nil && !isServerError(err) {
+		stmt.fc.wp.desynced.Store(true)
+		return nil, err
+	}
+	if allocErr != nil {
+		// no statement was allocated, and the prepare only failed because of that
+		return nil, allocErr
+	}
 	if err != nil {
-		return
+		stmt.dropUnexecuted()
+		return nil, err
 	}
 
 	stmt.stmtType, stmt.resultXsqlda, err = stmt.fc.wp.parse_xsqlda(buf, stmt.stmtHandle)
 	if err != nil {
+		stmt.dropUnexecuted()
 		return nil, err
 	}
 
@@ -472,6 +514,7 @@ func newFirebirdsqlStmt(fc *firebirdsqlConn, query string) (stmt *firebirdsqlStm
 	// Resolve array column metadata (element type, dimensions) for any
 	// array-typed output columns; failures fail the prepare, mirroring fbx.
 	if err = resolveArrayMeta(fc, stmt.resultXsqlda); err != nil {
+		stmt.dropUnexecuted()
 		return nil, err
 	}
 
