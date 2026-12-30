@@ -109,6 +109,18 @@ Legend: ✅ pass · ⏭️ skip (version/capability gate or server configuration
 | `TestArrayMetadataErrorFreesStatement` | A prepare that fails on the client, while looking up array metadata, leaves no statement handle on the server | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
 | `TestHandleExhaustionRetiresConnection` | A connection that ran out of server handles is dropped from the pool after rollback, the original error is returned, the next transaction commits once on a new connection; an ordinary prepare error keeps the connection | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
 
+### Wire compression — compression_test.go, compression_live_test.go
+
+| Test | What it verifies | FB 2.5 | FB 3.0 | FB 4.0 | FB 5.0 |
+|---|---|:-:|:-:|:-:|:-:|
+| `TestWireCompressFlush` | Offline: each `Flush` sync-flushes one decodable packet; initial/redundant `Flush` and zero-length `Write`+`Flush` emit 0 bytes; mid-stream `setCryptKey` (`ChaCha64`, `Arc4`) layers compression inside encryption | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestWireCompressRefusesUnsolicited` | Offline: unsolicited `pflag_compress` on `op_accept`/`op_accept_data`/`op_cond_accept` (including empty auth data and Services options) is refused with `errUnsolicitedWireCompress` (not `driver.ErrBadConn`) and 0 bytes written | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestWireCompressRefusesProtocolBelow13` | Offline: `pflag_compress` on protocol `< 13` is refused with `errWireCompressUnsupportedProtocol` (not `driver.ErrBadConn`) and 0 bytes written | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestWireCompressNonFirebirdPeerReportsProtocolError` | Offline: a non-Firebird peer response (e.g. HTTP) whose bytes 12–15 have the `0x100` bit set still reports a protocol error rather than unsolicited compression | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestWireCompressHandshakeAcceptTypes` | Offline: canned frames for `op_accept`/`op_accept_data` switch timing and `pflag_win_sspi_nego` masking; `net.Pipe` for full `op_cond_accept` SRP + `op_crypt` (`ChaCha64`, `Arc4`, `wire_crypt=required`) | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestWireCompressLive` | Live: `wire_compress=true` across default, `wire_crypt=required` (FB 3+), `wire_crypt=false` (skips when server requires encryption), `Srp`, and `Legacy_Auth` (which may log in via `Srp` on FB 3+ when `AuthServer` omits `Legacy_Auth`); verifies `WIRE_COMPRESSED=TRUE` (protocol 13+), `WireCipher`, multi-MB fetch, and 128 KiB mixed random/repetitive BLOB round trip | ✅ pass | ✅ pass | ✅ pass | ✅ pass |
+| `TestWireCompressMITMUnsolicitedRefusedLive` | Live (FB 3+): TCP proxy flipping `pflag_compress` in plaintext `op_connect` is refused with `errUnsolicitedWireCompress` on `?wire_compress=false&wire_crypt=required`; unflipped control connects encrypted and uncompressed | ⏭️ skip | ✅ pass | ✅ pass | ✅ pass |
+
 ### Additions to existing files
 
 | Test | What it verifies | FB 2.5 | FB 3.0 | FB 4.0 | FB 5.0 |

@@ -153,6 +153,9 @@ func (w cryptWriter) Write(buf []byte) (int, error) { return w.c.rawWrite(buf) }
 
 func (c *wireChannel) Write(buf []byte) (n int, err error) {
 	if c.compressor != nil {
+		if len(buf) == 0 {
+			return 0, nil
+		}
 		c.compressedOut = true
 		return c.compressor.Write(buf)
 	}

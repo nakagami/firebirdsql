@@ -228,6 +228,8 @@ func (stmt *firebirdsqlStmt) enforceDeadline(ctx context.Context) func() {
 // the server responded (a fallback for Go timer starvation on loaded machines).
 // It resets the connection deadline, sends op_cancel so the server cleans up,
 // reads the resulting error response, and returns it.
+// On a compressed connection, os.ErrDeadlineExceeded latches in compress/zlib,
+// so opResponseTimeout fails immediately and evicts the connection.
 func (stmt *firebirdsqlStmt) cancelAndDrain() error {
 	stmt.fc.wp.conn.SetDeadline(time.Time{}) // re-enable I/O before the op_cancel write
 	stmt.fc.wp.opCancel(fb_cancel_raise)
