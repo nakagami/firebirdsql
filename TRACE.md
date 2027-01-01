@@ -79,11 +79,12 @@ uses those existing items rather than assuming a Firebird 5 capability.
 Run `scripts/test-trace-matrix.sh VERSION` to create an isolated Docker server
 and run the full existing suite with the race detector. Supported matrix arguments:
 `2.5.9`, `3.0.10`, `4.0.6`, `5.0.0`, `5.0.3`, `5.0.4`.
-The default Go version is 1.22. Set `GO_VERSION` or `TEST_PATTERN` to select a
+The default Go version is 1.25. Set `GO_VERSION` or `TEST_PATTERN` to select a
 runtime or test subset. Images are pinned by digest; the live test logs the exact server banner. No production server is used.
 On Firebird 3.0+ the server runs with CI's `AuthServer` and `WireCrypt = Enabled` settings.
 
-The dedicated CI matrix runs the Trace/service regression subset on Go 1.22.
+The dedicated CI matrix runs the Trace/service regression subset on Go 1.25,
+1.26, and 1.27.
 `FIREBIRDSQL_TRACE_TEST=1` enables the live Trace test for a separately provisioned
 server; existing test settings (`FIREBIRD_TEST_SERVER_ADDR`, `ISC_USER`,
 `ISC_PASSWORD`) still apply. Use only an isolated server with Trace privileges.
@@ -123,5 +124,5 @@ parser 702,776 executions without failure (10 seconds each). `go vet
 -composites=false ./...` passes; default vet still reports the pre-existing
 unkeyed `sql.TxOptions` literal in `driver_go18_test.go`.
 
-The reproducible script was also executed successfully with Go 1.22 on Firebird
+The reproducible script was also executed successfully with Go 1.25 on Firebird
 5.0.4 for all new unit/lifecycle tests and the live Trace scenario, with `-race`.

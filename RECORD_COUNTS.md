@@ -63,7 +63,7 @@ Use the existing `ISC_USER`/`ISC_PASSWORD` test settings as necessary. Full-suit
 Docker runs should put the test runner in the server's network namespace, so the
 auxiliary port used by the existing event tests is reachable. The matrix runner
 shared with PR #286 provides this setup (the script is identical in both PRs).
-The dedicated Go 1.22 CI matrix runs these regressions on all five server versions;
+The dedicated Go 1.25 CI matrix runs these regressions on all five server versions;
 the tests also run in the existing Firebird 2.5 and 3 CI jobs. HQBird/vendor servers and performance under production
 load have not been verified.
 
@@ -76,7 +76,7 @@ Verified locally on 2026-09-05:
 | LI-V4.0.6.3221 | Full suite with race detector, pass |
 | LI-V5.0.4.1812 | Full suite with race detector, pass |
 | LI-V5.0.3.1683 | Focused live records test with race detector, pass |
-| LI-V5.0.0.1306 | Focused live/unit records tests with race detector, pass on Go 1.22 |
+| LI-V5.0.0.1306 | Focused live/unit records tests with race detector, pass on Go 1.25 |
 
 Full runs used Go 1.26.3 Linux amd64 and returned PASS with the existing
 version/fixture skips. These include features unsupported on older engines,

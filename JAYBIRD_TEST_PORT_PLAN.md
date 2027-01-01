@@ -648,7 +648,7 @@ Added `FuzzParseDSN` (DSN parser never panics on hostile input — immediately c
 
 ### Phase 10 — CI matrix — **DONE** ✅
 
-Added `.github/workflows/test_fb4.yml` and `test_fb5.yml`: Docker service container (`firebirdsql/firebird:4.0.5` / `5.0.3`, `ISC_PASSWORD=masterkey`, port 3050), TCP wait loop, Go 1.22/1.23 matrix, `go test -race ./...`. FB4/FB5 jobs run the tests that FB2.5/FB3 jobs skip via the version/protocol gates from Phase 1.
+Added `.github/workflows/test_fb4.yml` and `test_fb5.yml`: Docker service container (`firebirdsql/firebird:4.0.5` / `5.0.3`, `ISC_PASSWORD=masterkey`, port 3050), TCP wait loop, Go 1.25/1.26/1.27 matrix, `go test -race ./...`. FB4/FB5 jobs run the tests that FB2.5/FB3 jobs skip via the version/protocol gates from Phase 1.
 
 ---
 

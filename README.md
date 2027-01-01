@@ -5,7 +5,7 @@ Firebird RDBMS https://firebirdsql.org SQL driver for Go
 ## Requirements
 
 * Firebird 2.5 or higher
-* Go 1.22 or higher
+* Go 1.25 or higher
 
 ## Example
 
@@ -312,7 +312,7 @@ array fetching and errors. Exact `int`, `int32`, `int64`, `float64`, and `bool`
 destinations avoid reflection; out-of-range integers and other conversions use
 `database/sql.ConvertAssign` to preserve standard scan behavior and errors.
 
-The minimum supported Go version remains 1.22. Earlier Go versions keep using
+The minimum supported Go version is 1.25. Go 1.25 and 1.26 use
 `driver.Rows.Next` through `database/sql`.
 
 On Go 1.27+, `database/sql` holds the connection lock while calling

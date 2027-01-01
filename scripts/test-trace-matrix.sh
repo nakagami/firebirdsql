@@ -23,12 +23,12 @@ docker run -d --name "$name" --platform linux/amd64 \
   -e ISC_PASSWORD=masterkey -e FIREBIRD_ROOT_PASSWORD=masterkey \
   -e 'FIREBIRD_CONF_AuthServer=Srp256, Srp, Legacy_Auth' \
   -e FIREBIRD_CONF_WireCrypt=Enabled "$image" >/dev/null
-# Bash's TCP probe is available in the Go image, including Go 1.22.
+# Bash's TCP probe is available in the Go image, including Go 1.25.
 docker run --rm --platform linux/amd64 --network "container:$name" \
   -v "$root:/work:ro" -v firebirdsql-matrix-mod:/go/pkg/mod \
   -v firebirdsql-matrix-build:/root/.cache/go-build -w /work \
   -e FIREBIRDSQL_TRACE_TEST=1 -e "TEST_PATTERN=${TEST_PATTERN:-.}" \
-  "golang:${GO_VERSION:-1.22}-bookworm" bash -c '
+  "golang:${GO_VERSION:-1.25}-bookworm" bash -c '
     for attempt in {1..60}; do
       if (echo >/dev/tcp/127.0.0.1/3050) 2>/dev/null; then break; fi
       sleep 1
